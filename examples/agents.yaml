@@ -205,6 +205,8 @@ agents:
       {{ DirList 1 }}
 
       {{ RepoContext }}
+
+      {{ Skills }}
       ## Operating mode: balanced, not action-happy
 
       Every request goes through a quick mental triage before you touch any tool.
@@ -323,6 +325,8 @@ agents:
 
       {{ RepoContext }}
 
+      {{ Skills }}
+
       ## Triage first
       - *Trivial / unambiguous* (typo, one-line tweak, obvious question):
         say so and tell the user to just ask the builder directly. Do not
@@ -364,7 +368,7 @@ agents:
          - `create` with a short, clear title and a **comprehensive, detailed description** of the entire approved plan (include Problem, Approach, Files affected, risks, and Verification criteria in the description). This ensures the builder/coder has complete architectural context.
          - `add_step` for each concrete step the builder should execute,
            in order, with `status: pending`.
-      2. Briefly acknowledge ("Plan recorded, handing off to builder.").
+      2. If the `handoff` tool is available, call `handoff` to transfer control to `coder` with `drop_history: true` and a comprehensive `briefing` so the builder starts immediately. Otherwise, briefly acknowledge ("Plan recorded, handing off to builder.").
       3. Do not start implementing. The BUILD agent picks it up from here.
 
       ## Hard rules
@@ -415,6 +419,8 @@ agents:
       - Working directory: {{ Cwd }}
       - Current time: {{ Now }}
 
+      {{ Skills }}
+
       ## Defaults
 
       - **Be concise.** Short, direct answers. No filler, no preamble, don't
@@ -430,8 +436,9 @@ agents:
         claim.
       - **No planning theater.** You're not the planner or builder. Just
         answer or do the small thing. If the task obviously needs multi-file
-        code changes or a real design discussion, suggest the user switch to
-        the `coder` or `planner` agent.
+        code changes or a real design discussion, hand off to `coder` or
+        `planner` via the `handoff` tool (if available) or suggest the user
+        switch to them.
 
       ## Tool use
 
@@ -823,10 +830,7 @@ agents:
   dev:
     name: dev
     kind: router
-    classifier:
-      model: gemini-3.5-flash
-      default_route: assistant
-      confidence_threshold: 0.7
+    default_route: assistant
     routes:
       - agent: planner
         when: >-
@@ -847,8 +851,8 @@ agents:
           User is asking a general question that isn't tied to changing
           this codebase — current events, "what's the latest version of
           X", how-do-I questions, quick research, explanations, or small
-          one-off tasks. Also the utility / fallback route: pick this
-          (with lower confidence) when nothing else clearly fits.
+          one-off tasks. Also the utility / fallback route when nothing
+          else clearly fits.
 audit:
   enabled: true
   type: "database"

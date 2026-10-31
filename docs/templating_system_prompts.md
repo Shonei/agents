@@ -57,6 +57,14 @@ Discovers and embeds repository instruction files from the current working direc
 {{ RepoContext }}
 ```
 
+### `{{ Skills }}`
+Discovers AI skills from local directories (`.skills/`, `skills/`) and the global skills directory (`~/agents/skills/`), with local skills taking precedence over global skills on name collisions. Renders a `<skills>` block containing the skill catalog (`name`, `SKILL.md` path, and `description`) and instructions to load relevant `SKILL.md` files via `view_file`. Returns an empty string if no skills are found.
+
+**Example:**
+```
+{{ Skills }}
+```
+
 ### `{{ Plan }}`
 Returns the current global plan state, if any. Available when the agent has the `plan` tool enabled.
 

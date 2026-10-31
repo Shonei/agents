@@ -31,6 +31,7 @@ func Execute() {
 	prompt := NewSystemPrompt(configFactory)
 	tools := NewTools(configFactory)
 	contextCmd := NewContext(configFactory)
+	skillsCmd := NewSkills(configFactory)
 
 	rootCmd.AddCommand(add)
 	rootCmd.AddCommand(list)
@@ -40,6 +41,7 @@ func Execute() {
 	rootCmd.AddCommand(prompt)
 	rootCmd.AddCommand(tools)
 	rootCmd.AddCommand(contextCmd)
+	rootCmd.AddCommand(skillsCmd)
 
 	rootCmd.PersistentPostRun = func(cmd *cobra.Command, args []string) {
 		_ = configFactory.Close()

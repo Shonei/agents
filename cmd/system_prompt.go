@@ -61,6 +61,11 @@ func (a *sPrompt) Run(cmd *cobra.Command, args []string) {
 func (a *sPrompt) printRouter(name string, agent config.Agent) {
 	a.print(fmt.Sprintf("# %s (router)\n", name))
 
+	meta := make([]sdk.RouteMeta, 0, len(agent.Routes))
+	for _, route := range agent.Routes {
+		meta = append(meta, sdk.RouteMeta{Agent: route.Agent, When: route.When})
+	}
+
 	for _, route := range agent.Routes {
 		sub := a.configFactory.GetAgent(route.Agent)
 
@@ -69,7 +74,8 @@ func (a *sPrompt) printRouter(name string, agent config.Agent) {
 			utils.NewExitError().WithMessage("failed to render prompt for " + route.Agent).WithReason(err).Done()
 		}
 
-		a.print(fmt.Sprintf("\n## %s\n\n%s\n", route.Agent, rendered))
+		augmented := sdk.AugmentRoutePrompt(rendered, route.Agent, meta)
+		a.print(fmt.Sprintf("\n## %s\n\n%s\n", route.Agent, augmented))
 	}
 }
 

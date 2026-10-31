@@ -18,6 +18,11 @@ const (
 // ErrToolAborted halts the turn immediately and bubbles out of RunTurn / Chat.
 var ErrToolAborted = errors.New("tool execution aborted by user")
 
+// ErrHandoffRequested is returned by the router handoff tool to signal that
+// the current sub-agent's turn should end immediately after recording the tool
+// result so control can transfer to the target sub-agent.
+var ErrHandoffRequested = errors.New("agent requested handoff")
+
 // ToolConfirmationDetail is an ordered key-value pair (or single line if Key is empty)
 // describing what a tool is about to do.
 type ToolConfirmationDetail struct {
@@ -83,9 +88,9 @@ type IO interface {
 	Compacting(inputTokens, budget, evictedCount, totalCount int)
 
 	// RouteHandoff notifies the user that RouterAI switched active sub-agents.
-	RouteHandoff(from, to string, pick RouteSelection)
+	RouteHandoff(from, to string, dropHistory bool)
 
-	// Warn outputs a non-fatal warning (e.g. compaction failure, classifier fallback).
+	// Warn outputs a non-fatal warning (e.g. compaction failure, handoff limit).
 	Warn(format string, args ...any)
 }
 
@@ -127,6 +132,6 @@ func (n *NoopIO) ToolCall(_ string, _ map[string]any) {}
 
 func (n *NoopIO) Compacting(_, _, _, _ int) {}
 
-func (n *NoopIO) RouteHandoff(_ string, _ string, _ RouteSelection) {}
+func (n *NoopIO) RouteHandoff(_, _ string, _ bool) {}
 
 func (n *NoopIO) Warn(_ string, _ ...any) {}

@@ -2,6 +2,7 @@ package sdk
 
 import (
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ func Test_SystemPromptBuilder(t *testing.T) {
 		"DirList(int) string",
 		"Now() string",
 		"RepoContext() string",
+		"Skills() string",
 	}
 
 	for _, f := range expect {
@@ -203,5 +205,64 @@ func TestRenderPrompt_ValidationAndCapitalization(t *testing.T) {
 		t.Error("expected error due to duplicate template keys, got nil")
 	} else if !strings.Contains(err.Error(), "duplicate template key") {
 		t.Errorf("expected duplicate error message, got: %v", err)
+	}
+}
+
+func Test_Skills(t *testing.T) {
+	tempWork := t.TempDir()
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+
+	originalWd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("failed to get cwd: %v", err)
+	}
+	defer func() { _ = os.Chdir(originalWd) }()
+
+	if err := os.Chdir(tempWork); err != nil {
+		t.Fatalf("failed to chdir: %v", err)
+	}
+
+	// 1. When no skills exist, {{ Skills }} renders to empty string
+	rendered, err := RenderPrompt("{{ Skills }}", nil)
+	if err != nil {
+		t.Fatalf("RenderPrompt failed: %v", err)
+	}
+	if rendered != "" {
+		t.Errorf("expected empty skills block, got %q", rendered)
+	}
+
+	// 2. Add a local skill in .skills/review-helper/SKILL.md and a global skill in ~/agents/skills/global-tool/SKILL.md
+	localSkillDir := filepath.Join(tempWork, ".skills", "review-helper")
+	if err := os.MkdirAll(localSkillDir, 0o750); err != nil {
+		t.Fatalf("failed to mkdir local skill: %v", err)
+	}
+	localSkillPath := filepath.Join(localSkillDir, "SKILL.md")
+	if err := os.WriteFile(localSkillPath, []byte("---\nname: review-helper\ndescription: Helps review PRs\n---\n# Review\n"), 0o600); err != nil {
+		t.Fatalf("failed to write local SKILL.md: %v", err)
+	}
+
+	globalSkillDir := filepath.Join(tempHome, "agents", "skills", "global-tool")
+	if err := os.MkdirAll(globalSkillDir, 0o750); err != nil {
+		t.Fatalf("failed to mkdir global skill: %v", err)
+	}
+	globalSkillPath := filepath.Join(globalSkillDir, "SKILL.md")
+	if err := os.WriteFile(globalSkillPath, []byte("---\nname: global-tool\ndescription: Global utility skill\n---\n# Global\n"), 0o600); err != nil {
+		t.Fatalf("failed to write global SKILL.md: %v", err)
+	}
+
+	rendered, err = RenderPrompt("{{ Skills }}", nil)
+	if err != nil {
+		t.Fatalf("RenderPrompt failed: %v", err)
+	}
+
+	if !strings.Contains(rendered, "<skills>") || !strings.Contains(rendered, "</skills>") {
+		t.Errorf("expected <skills> block, got:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "- global-tool ("+globalSkillPath+"): Global utility skill") {
+		t.Errorf("missing global-tool entry in:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "- review-helper ("+localSkillPath+"): Helps review PRs") {
+		t.Errorf("missing review-helper entry in:\n%s", rendered)
 	}
 }

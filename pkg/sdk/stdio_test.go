@@ -64,6 +64,7 @@ func TestStdIO_ConfirmTool(t *testing.T) {
 		input    string
 		expected ToolExecutionChoice
 	}{
+		{"Empty enter", "\n", ToolExecutionYes},
 		{"Lower y", "y\n", ToolExecutionYes},
 		{"Upper YES", "YES\n", ToolExecutionYes},
 		{"Lower s", "s\n", ToolExecutionSkip},
@@ -177,7 +178,7 @@ func TestStdIO_OptionsFiltering(t *testing.T) {
 		s.Grounding(&GroundingMetadata{WebSearchQueries: []string{"q"}})
 		s.ToolCall("bash", map[string]any{"command": "pwd"})
 		s.Compacting(1000, 500, 4, 8)
-		s.RouteHandoff("planner", "builder", RouteSelection{Route: "builder", Confidence: 0.9, Reason: "approved"})
+		s.RouteHandoff("planner", "builder", true)
 
 		if out.Len() != 0 {
 			t.Errorf("expected quiet mode to suppress routine stdout, got %q", out.String())

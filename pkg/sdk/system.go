@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/Shonei/agents/pkg/skills"
 	"github.com/Shonei/agents/pkg/utils"
 )
 
@@ -75,6 +76,15 @@ func (s *SystemPromptBuilder) RepoContext() string {
 	}
 
 	return ""
+}
+
+func (s *SystemPromptBuilder) Skills() string {
+	discovered, err := skills.Discover(s.Cwd(), skills.DefaultGlobalDir())
+	if err != nil {
+		return ""
+	}
+
+	return skills.FormatCatalog(discovered)
 }
 
 // GetAvailableFunctions returns an array of methods attached to this struct
@@ -154,6 +164,7 @@ func RenderPrompt(prompt string, tools []AITool) (string, error) {
 		"OSInfo":      builder.OSInfo,
 		"Shell":       builder.Shell,
 		"RepoContext": builder.RepoContext,
+		"Skills":      builder.Skills,
 		"DirList":     builder.DirList,
 	}
 

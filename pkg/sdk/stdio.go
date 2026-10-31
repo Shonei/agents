@@ -131,7 +131,7 @@ func (s *StdIO) ConfirmTool(conf ToolConfirmation) (ToolExecutionChoice, error) 
 	answer := ToolExecutionUnknown
 
 	switch input {
-	case "y", "yes":
+	case "", "y", "yes":
 		answer = ToolExecutionYes
 	case "s", "skip":
 		answer = ToolExecutionSkip
@@ -270,21 +270,18 @@ func (s *StdIO) Compacting(inputTokens, budget, evictedCount, totalCount int) {
 	)
 }
 
-func (s *StdIO) RouteHandoff(from, to string, pick RouteSelection) {
+func (s *StdIO) RouteHandoff(from, to string, dropHistory bool) {
 	if s.quiet {
 		return
 	}
 
 	c := color.New(color.FgYellow, color.Bold)
-	reason := strings.TrimSpace(pick.Reason)
-	if reason == "" {
-		c.Fprintf(s.out, "Handoff: %s -> %s (confidence %.2f)\n", from, to, pick.Confidence)
-
-		return
+	mode := "history preserved"
+	if dropHistory {
+		mode = "history cleared"
 	}
 
-	c.Fprintf(s.out, "Handoff: %s -> %s (confidence %.2f) -- %s\n",
-		from, to, pick.Confidence, reason)
+	c.Fprintf(s.out, "Handoff: %s -> %s (%s)\n", from, to, mode)
 }
 
 func (s *StdIO) Warn(format string, args ...any) {

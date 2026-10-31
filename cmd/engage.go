@@ -211,20 +211,18 @@ func (a *engage) buildRouter(name string, agent config.Agent, auditLogger audit.
 		meta = append(meta, sdk.RouteMeta{Agent: route.Agent, When: route.When})
 	}
 
-	classifierAgent := a.newModelAgent(config.Agent{Model: agent.Classifier.Model})
-
 	routerAudit := audit.NewAudit(auditLogger)
-	routerAudit.User(sdk.SynthesizeRouterPrompt(name, meta, routes, agent.Classifier.Model), "", nil, nil)
 
 	router := sdk.NewRouterAI(
 		name,
 		routes,
 		meta,
-		classifierAgent,
-		agent.Classifier.DefaultRoute,
-		agent.Classifier.ConfidenceThreshold,
+		agent.DefaultRoute,
 		routerAudit,
 	)
+
+	routerAudit.User(sdk.SynthesizeRouterPrompt(name, meta, routes, agent.DefaultRoute), "", nil, nil)
+
 	router.SetIO(sdk.NewStdIO(sdk.StdIOOptions{
 		HideThinking:  a.configFactory.Config.HideThinking,
 		HideGrounding: a.configFactory.Config.HideGrounding,

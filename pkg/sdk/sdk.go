@@ -479,9 +479,10 @@ func (a *AI) RunTurn(history []InputMessage) ([]InputMessage, error) {
 			if err != nil && toolErr == nil {
 				// Keep running the remaining tool_use blocks so earlier
 				// successes are not discarded when a later call hard-fails,
-				// unless the user explicitly aborted execution.
+				// unless the user explicitly aborted execution or the agent
+				// requested a router handoff.
 				toolErr = err
-				if errors.Is(err, ErrToolAborted) {
+				if errors.Is(err, ErrToolAborted) || errors.Is(err, ErrHandoffRequested) {
 					break
 				}
 			}
@@ -515,6 +516,14 @@ func (a *AI) processTools(toolCall ResponseContentBlock) ([]ContentBlock, error)
 		if err != nil {
 			if errors.Is(err, ErrToolAborted) {
 				return nil, err
+			}
+
+			if errors.Is(err, ErrHandoffRequested) {
+				resultContent, _ := result.(string)
+				block := NewToolResultContentBlock(toolCall.ID, toolCall.Name, resultContent, false)
+				a.logToolResult(block)
+
+				return []ContentBlock{block}, err
 			}
 
 			// All other tool execution failures are soft: send an error
@@ -593,16 +602,10 @@ type functionResponseAudit struct {
 	Response any    `json:"response"`
 }
 
-type routeSelectionAudit struct {
-	Route      string  `json:"route"`
-	Confidence float64 `json:"confidence"`
-	Reason     string  `json:"reason"`
-	LatencyMs  int64   `json:"latency_ms"`
-}
-
 type handoffAudit struct {
 	From         string `json:"from"`
 	To           string `json:"to"`
 	Summary      string `json:"summary"`
+	DropHistory  bool   `json:"drop_history"`
 	SystemPrompt string `json:"system_prompt,omitempty"`
 }

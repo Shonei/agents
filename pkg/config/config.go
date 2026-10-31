@@ -58,9 +58,9 @@ type Agent struct {
 	Tools              []ToolCall `yaml:"tools,omitempty"`
 
 	// Router-only fields. Populated when Kind == AgentKindRouter.
-	Kind       string            `yaml:"kind,omitempty"`
-	Classifier *ClassifierConfig `yaml:"classifier,omitempty"`
-	Routes     []RouteConfig     `yaml:"routes,omitempty"`
+	Kind         string        `yaml:"kind,omitempty"`
+	DefaultRoute string        `yaml:"default_route,omitempty"`
+	Routes       []RouteConfig `yaml:"routes,omitempty"`
 }
 
 // Agent kinds. An empty Kind is treated as AgentKindAgent for backward
@@ -70,18 +70,10 @@ const (
 	AgentKindRouter = "router"
 )
 
-// ClassifierConfig configures the cheap-ish per-turn classifier that
-// powers a router agent. Only the sticky strategy is supported in v1.
-type ClassifierConfig struct {
-	Model               string  `yaml:"model"`
-	Strategy            string  `yaml:"strategy"`
-	DefaultRoute        string  `yaml:"default_route"`
-	ConfidenceThreshold float64 `yaml:"confidence_threshold"`
-}
-
 // RouteConfig declares a single sub-agent route inside a router agent.
 // Agent is the name of another agent in the same config; When is a short
-// natural-language hint shown to the classifier.
+// natural-language description shown to peer agents so they know when to
+// hand off to this route.
 type RouteConfig struct {
 	Agent string `yaml:"agent"`
 	When  string `yaml:"when"`
@@ -91,16 +83,6 @@ type ToolCall struct {
 	Name   string            `yaml:"name"`
 	Config map[string]string `yaml:"config,omitempty"`
 }
-
-// DefaultConfidenceThreshold is the fallback confidence threshold applied
-// to a router when the YAML omits it. Picked to bias towards stability:
-// the classifier must be reasonably sure before we incur a handoff.
-const DefaultConfidenceThreshold = 0.7
-
-// ClassifierStrategySticky is the only strategy supported in v1. The
-// router re-classifies every turn but only swaps the active sub-agent
-// when the classifier confidently picks a different route.
-const ClassifierStrategySticky = "sticky"
 
 // IsRouter reports whether the agent is configured as a router rather
 // than a plain LLM-backed agent.
@@ -341,30 +323,8 @@ func normalizeAndValidateAgents(c *Config) error {
 }
 
 func validateRouterAgent(name string, agent *Agent, all map[string]Agent) error {
-	if agent.Classifier == nil {
-		return fmt.Errorf("router %q: missing classifier block", name)
-	}
-
-	if agent.Classifier.Model == "" {
-		return fmt.Errorf("router %q: classifier.model is required", name)
-	}
-
-	if agent.Classifier.Strategy == "" {
-		agent.Classifier.Strategy = ClassifierStrategySticky
-	}
-
-	if agent.Classifier.Strategy != ClassifierStrategySticky {
-		return fmt.Errorf("router %q: classifier.strategy %q is not supported (only %q in v1)",
-			name, agent.Classifier.Strategy, ClassifierStrategySticky)
-	}
-
-	if agent.Classifier.ConfidenceThreshold == 0 {
-		agent.Classifier.ConfidenceThreshold = DefaultConfidenceThreshold
-	}
-
-	if agent.Classifier.ConfidenceThreshold < 0 || agent.Classifier.ConfidenceThreshold > 1 {
-		return fmt.Errorf("router %q: classifier.confidence_threshold must be in [0,1], got %v",
-			name, agent.Classifier.ConfidenceThreshold)
+	if agent.DefaultRoute == "" {
+		return fmt.Errorf("router %q: default_route is required", name)
 	}
 
 	if len(agent.Routes) < 2 {
@@ -398,9 +358,9 @@ func validateRouterAgent(name string, agent *Agent, all map[string]Agent) error 
 		seen[route.Agent] = struct{}{}
 	}
 
-	if _, ok := seen[agent.Classifier.DefaultRoute]; !ok {
-		return fmt.Errorf("router %q: classifier.default_route %q is not one of the configured routes",
-			name, agent.Classifier.DefaultRoute)
+	if _, ok := seen[agent.DefaultRoute]; !ok {
+		return fmt.Errorf("router %q: default_route %q is not one of the configured routes",
+			name, agent.DefaultRoute)
 	}
 
 	return nil

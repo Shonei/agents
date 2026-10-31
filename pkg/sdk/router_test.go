@@ -62,152 +62,190 @@ func textResponse(text string) *MessageResponse {
 	}
 }
 
-func routeResponse(route string, confidence float64, reason string) *MessageResponse {
+func handoffResponse(route, briefing string, dropHistory bool) *MessageResponse {
 	return &MessageResponse{
 		Role: RoleAssistant,
 		Content: []ResponseContentBlock{{
 			Type: ContentTypeToolUse,
-			Name: classifierToolName,
+			ID:   "call_handoff_1",
+			Name: handoffToolName,
 			Input: map[string]interface{}{
-				"route":      route,
-				"confidence": confidence,
-				"reason":     reason,
+				"route":        route,
+				"briefing":     briefing,
+				"drop_history": dropHistory,
 			},
 		}},
 	}
 }
 
-func TestRouterStaysOnLowConfidence(t *testing.T) {
+func TestRouterStaysOnCurrentWhenNoHandoffCalled(t *testing.T) {
 	plannerAI, plannerAgent := newScriptedAI("planner", textResponse("planner reply"))
 	builderAI, builderAgent := newScriptedAI("builder")
 
-	classifierAgent := &fakeAgent{
-		name:      "classifier",
-		responses: []*MessageResponse{routeResponse("builder", 0.4, "weak signal")},
-	}
-
 	router := NewRouterAI(
 		"dev",
 		map[string]*AI{"planner": plannerAI, "builder": builderAI},
 		[]RouteMeta{{Agent: "planner", When: "exploring"}, {Agent: "builder", When: "implementing"}},
-		classifierAgent,
 		"planner",
-		0.7,
 		audit.NewAudit(audit.NewNoopLogger()),
 	)
 
-	err := router.handleTurn("looks good, let's build it")
+	err := router.handleTurn("how should we structure this?")
 	assert.NoError(t, err)
 
-	assert.Equal(t, "planner", router.current, "low confidence should not switch routes")
-	assert.Len(t, plannerAgent.requests, 1, "active route handles the turn")
+	assert.Equal(t, "planner", router.current)
+	assert.Len(t, plannerAgent.requests, 1, "active route handles the turn directly with no classifier overhead")
 	assert.Len(t, builderAgent.requests, 0, "non-active route is untouched")
-	assert.Len(t, classifierAgent.requests, 1)
 }
 
-func TestRouterSwitchesOnConfidentPick(t *testing.T) {
-	plannerAI, plannerAgent := newScriptedAI("planner",
-		textResponse("acknowledged"),        // initial planner turn
-		textResponse("summary of planning"), // outgoing-agent summarization on handoff
+func TestRouterHandoffPreservesHistoryByDefault(t *testing.T) {
+	assistantAI, assistantAgent := newScriptedAI("assistant",
+		handoffResponse("builder", "User asked to fix a bug in router.go. Please inspect and fix it.", false),
 	)
-	builderAI, builderAgent := newScriptedAI("builder", textResponse("building..."))
+	builderAI, builderAgent := newScriptedAI("builder", textResponse("fixing router.go now"))
 
-	classifierAgent := &fakeAgent{
-		name: "classifier",
-		responses: []*MessageResponse{
-			routeResponse("planner", 0.95, "still scoping"),
-			routeResponse("builder", 0.9, "user approved plan"),
-		},
-	}
+	router := NewRouterAI(
+		"dev",
+		map[string]*AI{"assistant": assistantAI, "builder": builderAI},
+		[]RouteMeta{{Agent: "assistant", When: "general"}, {Agent: "builder", When: "implementing"}},
+		"assistant",
+		audit.NewAudit(audit.NewNoopLogger()),
+	)
+
+	assert.NoError(t, router.handleTurn("fix the bug in router.go"))
+	assert.Equal(t, "builder", router.current)
+	assert.Len(t, assistantAgent.requests, 1)
+	assert.Len(t, builderAgent.requests, 1, "builder runs immediately in the same turn")
+
+	builderReq := builderAgent.requests[0]
+	// Preserved history: [0] original user msg, [1] assistant handoff note, [2] user handoff briefing.
+	assert.Len(t, builderReq.Messages, 3)
+
+	origMsg, ok := builderReq.Messages[0].Content.(string)
+	assert.True(t, ok)
+	assert.Equal(t, "fix the bug in router.go", origMsg)
+
+	handoffMsg, ok := builderReq.Messages[2].Content.(string)
+	assert.True(t, ok)
+	assert.True(t, strings.HasPrefix(handoffMsg, "[Handoff from assistant to builder]"))
+	assert.Contains(t, handoffMsg, "The full prior conversation history is preserved above")
+	assert.Contains(t, handoffMsg, "User asked to fix a bug in router.go")
+}
+
+func TestRouterHandoffDropsHistoryWhenRequested(t *testing.T) {
+	plannerAI, plannerAgent := newScriptedAI("planner",
+		textResponse("Here is the proposed plan. Shall we proceed?"),
+		handoffResponse(
+			"builder",
+			"Prior conversation with user scoped the auth refactor. User approved the plan. Modify pkg/auth.go first.",
+			true,
+		),
+	)
+	builderAI, builderAgent := newScriptedAI("builder", textResponse("building pkg/auth.go..."))
 
 	router := NewRouterAI(
 		"dev",
 		map[string]*AI{"planner": plannerAI, "builder": builderAI},
 		[]RouteMeta{{Agent: "planner", When: "exploring"}, {Agent: "builder", When: "implementing"}},
-		classifierAgent,
 		"planner",
-		0.7,
 		audit.NewAudit(audit.NewNoopLogger()),
 	)
 
-	assert.NoError(t, router.handleTurn("how should we structure this?"))
+	// Turn 1: user scopes with planner.
+	assert.NoError(t, router.handleTurn("how should we structure auth?"))
 	assert.Equal(t, "planner", router.current)
 	assert.Len(t, plannerAgent.requests, 1)
 
+	// Turn 2: user approves; planner calls handoff with drop_history=true and builder runs in the same turn.
 	assert.NoError(t, router.handleTurn("looks good, let's build it"))
 	assert.Equal(t, "builder", router.current)
-
-	// planner saw: turn 1 user message AND the summarization request on handoff.
-	assert.Len(t, plannerAgent.requests, 2, "planner is asked to summarize during handoff")
-
-	// builder sees a clean view starting with the handoff summary.
+	assert.Len(t, plannerAgent.requests, 2)
 	assert.Len(t, builderAgent.requests, 1)
+
 	builderReq := builderAgent.requests[0]
-	assert.Equal(t, 2, len(builderReq.Messages), "builder sees [handoff_summary, user_msg]")
+	assert.Len(t, builderReq.Messages, 1, "drop_history=true starts builder with only the handoff briefing message")
 
 	first, ok := builderReq.Messages[0].Content.(string)
-	assert.True(t, ok, "handoff message should be plain text")
-	assert.True(t, strings.HasPrefix(first, "[Handoff from planner]"),
-		"expected handoff prefix, got %q", first)
-	assert.Contains(t, first, "summary of planning")
-
-	last, ok := builderReq.Messages[1].Content.(string)
 	assert.True(t, ok)
-	assert.Equal(t, "looks good, let's build it", last)
+	assert.True(t, strings.HasPrefix(first, "[Handoff from planner to builder]"))
+	assert.Contains(t, first, "A prior conversation took place between the user and the \"planner\" agent")
+	assert.Contains(t, first, "The prior conversation history was cleared")
+	assert.Contains(t, first, "Modify pkg/auth.go first.")
 }
 
-func TestRouterHandoffWithEmptyHistorySkipsSummary(t *testing.T) {
-	plannerAI, _ := newScriptedAI("planner")
-	builderAI, builderAgent := newScriptedAI("builder", textResponse("hi from builder"))
+func TestRouterHandoffValidationErrorsAllowRecovery(t *testing.T) {
+	// First call passes empty briefing -> soft error returned to planner -> planner retries with valid briefing.
+	plannerAI, plannerAgent := newScriptedAI("planner",
+		handoffResponse("builder", "   ", false),
+		handoffResponse("builder", "Valid briefing after retry.", true),
+	)
+	builderAI, builderAgent := newScriptedAI("builder", textResponse("builder done"))
 
-	classifierAgent := &fakeAgent{
-		name:      "classifier",
-		responses: []*MessageResponse{routeResponse("builder", 0.99, "user wants builder")},
+	router := NewRouterAI(
+		"dev",
+		map[string]*AI{"planner": plannerAI, "builder": builderAI},
+		[]RouteMeta{{Agent: "planner", When: "exploring"}, {Agent: "builder", When: "implementing"}},
+		"planner",
+		audit.NewAudit(audit.NewNoopLogger()),
+	)
+
+	assert.NoError(t, router.handleTurn("build it"))
+	assert.Equal(t, "builder", router.current)
+	assert.Len(t, plannerAgent.requests, 2, "planner got a second call to recover from empty briefing")
+	assert.Len(t, builderAgent.requests, 1)
+}
+
+func TestRouterCapsMaxHandoffsPerTurn(t *testing.T) {
+	// planner and builder ping-pong indefinitely; router must stop at maxHandoffsPerTurn.
+	plannerAI, _ := newScriptedAI("planner",
+		handoffResponse("builder", "to builder 1", true),
+		handoffResponse("builder", "to builder 2", true),
+		handoffResponse("builder", "to builder 3", true),
+	)
+	builderAI, _ := newScriptedAI("builder",
+		handoffResponse("planner", "back to planner 1", true),
+		handoffResponse("planner", "back to planner 2", true),
+	)
+
+	router := NewRouterAI(
+		"dev",
+		map[string]*AI{"planner": plannerAI, "builder": builderAI},
+		[]RouteMeta{{Agent: "planner", When: "exploring"}, {Agent: "builder", When: "implementing"}},
+		"planner",
+		audit.NewAudit(audit.NewNoopLogger()),
+	)
+
+	assert.NoError(t, router.handleTurn("ping pong"))
+	// After 3 handoffs (planner->builder, builder->planner, planner->builder), the 4th handoff is ignored.
+	assert.Equal(t, "builder", router.current)
+}
+
+func TestNewRouterAIRegistersHandoffToolAndAugmentsPrompt(t *testing.T) {
+	plannerAI, _ := newScriptedAI("planner")
+	plannerAI.SetSystemPromptSilent("You are the planner.")
+
+	builderAI, _ := newScriptedAI("builder")
+	builderAI.SetSystemPromptSilent("You are the builder.")
+
+	meta := []RouteMeta{
+		{Agent: "planner", When: "exploring"},
+		{Agent: "builder", When: "implementing"},
 	}
 
-	router := NewRouterAI(
+	_ = NewRouterAI(
 		"dev",
 		map[string]*AI{"planner": plannerAI, "builder": builderAI},
-		[]RouteMeta{{Agent: "planner", When: "exploring"}, {Agent: "builder", When: "implementing"}},
-		classifierAgent,
+		meta,
 		"planner",
-		0.7,
 		audit.NewAudit(audit.NewNoopLogger()),
 	)
 
-	assert.NoError(t, router.handleTurn("just go build it"))
-	assert.Equal(t, "builder", router.current)
+	assert.Contains(t, plannerAI.SystemPrompt(), "## Multi-Agent Routing & Handoff")
+	assert.Contains(t, plannerAI.SystemPrompt(), "- builder: implementing")
+	assert.NotContains(t, plannerAI.SystemPrompt(), "- planner: exploring", "self route should not be listed as a peer")
 
-	// builder receives only the user message — no synthetic handoff prefix.
-	assert.Len(t, builderAgent.requests, 1)
-	req := builderAgent.requests[0]
-	assert.Len(t, req.Messages, 1, "with empty prior history nothing to summarize")
-	msg, _ := req.Messages[0].Content.(string)
-	assert.Equal(t, "just go build it", msg)
-}
-
-func TestRouterClassifierErrorStaysOnCurrent(t *testing.T) {
-	plannerAI, plannerAgent := newScriptedAI("planner", textResponse("ok"))
-	builderAI, _ := newScriptedAI("builder")
-
-	// Classifier produces no responses → CreateMessage returns an empty
-	// response, the classifier's SelectRoute fails, the router falls back
-	// to current route.
-	classifierAgent := &fakeAgent{name: "classifier"}
-
-	router := NewRouterAI(
-		"dev",
-		map[string]*AI{"planner": plannerAI, "builder": builderAI},
-		[]RouteMeta{{Agent: "planner", When: "exploring"}, {Agent: "builder", When: "implementing"}},
-		classifierAgent,
-		"planner",
-		0.7,
-		audit.NewAudit(audit.NewNoopLogger()),
-	)
-
-	assert.NoError(t, router.handleTurn("hi"))
-	assert.Equal(t, "planner", router.current)
-	assert.Len(t, plannerAgent.requests, 1)
+	tools, _ := plannerAI.ConfiguredToolNames()
+	assert.Contains(t, tools, handoffToolName)
 }
 
 func TestSynthesizeRouterPromptIsDeterministic(t *testing.T) {
@@ -222,10 +260,10 @@ func TestSynthesizeRouterPromptIsDeterministic(t *testing.T) {
 		{Agent: "builder", When: "implementing"},
 	}
 
-	out1 := SynthesizeRouterPrompt("dev", meta, map[string]*AI{"planner": plannerAI, "builder": builderAI}, "gemini-3.1-pro-preview")
-	out2 := SynthesizeRouterPrompt("dev", meta, map[string]*AI{"builder": builderAI, "planner": plannerAI}, "gemini-3.1-pro-preview")
+	out1 := SynthesizeRouterPrompt("dev", meta, map[string]*AI{"planner": plannerAI, "builder": builderAI}, "planner")
+	out2 := SynthesizeRouterPrompt("dev", meta, map[string]*AI{"builder": builderAI, "planner": plannerAI}, "planner")
 
 	assert.Equal(t, out1, out2, "ordering of routes map should not affect hash")
 	assert.Contains(t, out1, "router: dev")
-	assert.Contains(t, out1, "classifier_model: gemini-3.1-pro-preview")
+	assert.Contains(t, out1, "default_route: planner")
 }

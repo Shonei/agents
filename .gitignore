@@ -14,3 +14,4 @@ audit-ui/dist/
 audit-viewer/node_modules/
 audit-viewer/bun.lock
 /systems/
+/skills/system/

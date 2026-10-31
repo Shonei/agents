@@ -30,7 +30,7 @@ func NewSystemPrompt(c *config.ConfigFactory) *cobra.Command {
 	}
 
 	flags := cmd.Flags()
-	flags.BoolVar(&a.pretty, "pretty", false, "Render a pretty makrdown version of the prompt")
+	flags.BoolVar(&a.pretty, "pretty", false, "Render a pretty markdown version of the prompt")
 
 	return cmd
 }

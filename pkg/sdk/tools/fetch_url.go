@@ -23,7 +23,7 @@ func (f *FetchURLTool) Description() string {
 	return "Fetches the content of a URL and returns it as text. Useful for reading web pages or documentation."
 }
 
-func (f *FetchURLTool) Init(config map[string]string, _ *config.ConfigFactory) {
+func (f *FetchURLTool) Init(_ map[string]string, _ *config.ConfigFactory) {
 }
 
 func (f *FetchURLTool) InputSchema() map[string]interface{} {
@@ -74,12 +74,12 @@ func (f *FetchURLTool) Call(input map[string]interface{}) (interface{}, error) {
 		// If parsing fails, we proceed with raw content to at least try markdown conversion
 		fmt.Fprintf(os.Stderr, "failed to parse HTML with goquery: %v\n", err)
 	} else {
-		// Extract metadata
-		title = doc.Find("title").Text()
-		description, _ = doc.Find("meta[name='description']").Attr("content")
-
-		// Remove noise elements
+		// Remove noise elements before extracting title so inline <svg><title> is ignored
 		doc.Find("script, style, nav, footer, header, noscript, svg, iframe, link[rel='stylesheet']").Remove()
+
+		// Extract metadata
+		title = doc.Find("title").First().Text()
+		description, _ = doc.Find("meta[name='description']").First().Attr("content")
 
 		cleanedHTML, err := doc.Html()
 		if err == nil {
@@ -96,7 +96,7 @@ func (f *FetchURLTool) Call(input map[string]interface{}) (interface{}, error) {
 	// 100kb limit roughly
 	const maxLen = 100000
 	if len(content) > maxLen {
-		content = content[:maxLen] + "\n... (content truncated)"
+		content = utils.TruncateUTF8(content, maxLen) + "\n... (content truncated)"
 	}
 
 	// Construct final output with metadata

@@ -31,11 +31,15 @@ func NewStorage(dbPath string) (*Storage, error) {
 
 	initErr := initDatabase(goquDB)
 	if initErr != nil {
+		_ = db.Close()
+
 		return nil, fmt.Errorf("failed to init database: %w", initErr)
 	}
 
 	runErr := runMigrations(goquDB)
 	if runErr != nil {
+		_ = db.Close()
+
 		return nil, fmt.Errorf("failed to run migrations: %w", runErr)
 	}
 
@@ -76,14 +80,17 @@ func (s *Storage) SaveSession(id string, hash string, prompt string, parentSessi
 	}
 
 	_, err = s.goquDB.Insert("audit_sessions").Rows(record).Executor().Exec()
+	if err != nil {
+		return fmt.Errorf("failed to insert audit session: %w", err)
+	}
 
-	return err
+	return nil
 }
 
 func (s *Storage) SaveEvent(id string, sessionID string, eventType string, content string, payload []byte) error {
-	// If payload is empty or "null", we can store empty JSON object or null
+	// If payload is empty or "null", store an empty JSON object
 	p := string(payload)
-	if len(payload) == 0 {
+	if len(payload) == 0 || p == "null" {
 		p = "{}"
 	}
 
@@ -96,6 +103,9 @@ func (s *Storage) SaveEvent(id string, sessionID string, eventType string, conte
 			"payload":    p,
 		},
 	).Executor().Exec()
+	if err != nil {
+		return fmt.Errorf("failed to insert audit event: %w", err)
+	}
 
-	return err
+	return nil
 }

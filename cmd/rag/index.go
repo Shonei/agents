@@ -78,8 +78,9 @@ func (r *indexCommand) indexFile() {
 
 		r.file = filepath.Join(cwd, r.file)
 	}
+	r.file = filepath.Clean(r.file)
 
-	storeName := r.file
+	storeName := filepath.Dir(r.file)
 
 	store := r.configFactory.GetDB()
 	geminiKey := r.configFactory.GetGeminiAPIKey()
@@ -97,30 +98,27 @@ func (r *indexCommand) indexFile() {
 		utils.NewExitError().WithMessage(fmt.Sprintf("refusing to index binary file %s", r.file)).Done()
 	}
 
-	file, err := os.ReadFile(r.file)
+	contentBytes, err := os.ReadFile(r.file)
 	if err != nil {
 		utils.NewExitError().WithMessage("failed to read file").WithReason(err).Done()
 	}
 
-	fileMeta := map[string]string{
-		"path": r.file,
-		"size": fmt.Sprintf("%d", len(file)),
-		"ext":  filepath.Ext(r.file),
-	}
-
-	vec, err := g.Embedding(string(file))
+	strategy, err := r.getStrategy()
 	if err != nil {
-		utils.NewExitError().WithMessage("failed to create embedding").WithReason(err).Done()
+		utils.NewExitError().WithMessage("failed to get strategy").WithReason(err).Done()
 	}
 
-	doc := &storage.Document{
-		Content: string(file),
-		Meta:    fileMeta,
-		Store:   storeName,
-		Vec:     vec,
+	fileObj := utils.File{
+		Path:    r.file,
+		Content: string(contentBytes),
 	}
 
-	if err := store.AddDocument(doc); err != nil {
+	chunks, err := strategy(fileObj.Path, fileObj.Content)
+	if err != nil {
+		utils.NewExitError().WithMessage("failed to chunk content").WithReason(err).Done()
+	}
+
+	if err := r.indexChunks(store, g, fileObj, chunks, storeName); err != nil {
 		utils.NewExitError().WithMessage("failed to store document").WithReason(err).Done()
 	}
 }
@@ -134,6 +132,7 @@ func (r *indexCommand) indexDir() {
 
 		r.dirPath = filepath.Join(cwd, r.dirPath)
 	}
+	r.dirPath = filepath.Clean(r.dirPath)
 
 	storeName := r.dirPath
 	store := r.configFactory.GetDB()
@@ -195,7 +194,16 @@ func (r *indexCommand) indexChunks(
 	storeName string,
 ) error {
 	for i, chunk := range chunks {
-		vec, err := g.Embedding(chunk.Content)
+		title := filepath.Base(file.Path)
+		if sym := chunk.Meta["symbol_name"]; sym != "" {
+			title = fmt.Sprintf("%s - %s", title, sym)
+		}
+
+		vec, err := g.Embedding(
+			chunk.Content,
+			gemini.WithTaskType(gemini.TaskTypeRetrievalDocument),
+			gemini.WithTitle(title),
+		)
 		if err != nil {
 			return fmt.Errorf("failed to create embedding: %w", err)
 		}
@@ -208,7 +216,6 @@ func (r *indexCommand) indexChunks(
 			"chunk":        fmt.Sprintf("%d", i),
 			"total_chunks": fmt.Sprintf("%d", len(chunks)),
 			"strategy":     r.strategy,
-			"file_content": file.Content,
 		}
 
 		for k, v := range chunk.Meta {

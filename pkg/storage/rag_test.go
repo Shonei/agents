@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -9,27 +8,7 @@ import (
 )
 
 func Test_initDB_and_run_migrations(t *testing.T) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("failed to get current directory: %v", err)
-	}
-
-	// if this changes make sure you update the gitignore
-	// I don't really want to push this to git
-	dbPath := filepath.Join(cwd, "testfiles/test.db")
-
-	_, err = os.Stat(dbPath)
-	if os.IsNotExist(err) {
-		err := os.MkdirAll(filepath.Dir(dbPath), 0o700)
-		if err != nil {
-			t.Fatalf("failed to create test directory: %v", err)
-		}
-	} else if err != nil {
-		t.Fatalf("unable to check db stats: %v", err)
-	} else {
-		// we start with a clean DB
-		_ = os.Remove(dbPath)
-	}
+	dbPath := filepath.Join(t.TempDir(), "test.db")
 
 	store, err := NewStorage(dbPath)
 	if err != nil {
@@ -291,5 +270,10 @@ func testMetaSearch(t *testing.T, store *Storage) {
 
 	if len(results) > 0 && results[0].Store != storeName {
 		t.Errorf("expected result from store %s, got %s", storeName, results[0].Store)
+	}
+
+	// Test 3: Invalid metadata key rejected
+	if _, err := store.MetaSearch(map[string]string{"bad'key": "test"}, storeName); err == nil {
+		t.Errorf("expected error for invalid metadata key, got nil")
 	}
 }

@@ -21,7 +21,7 @@ func (t *TodoTool) Description() string {
 	return "A todo list to help manage tasks, plan, and track progress. Use this to break down complex problems and remember what needs to be done."
 }
 
-func (t *TodoTool) Init(config map[string]string, configFactory *config.ConfigFactory) {
+func (t *TodoTool) Init(_ map[string]string, _ *config.ConfigFactory) {
 	if t.state == nil {
 		t.state = sdk.NewTodoState()
 	}
@@ -75,8 +75,13 @@ func (t *TodoTool) InputSchema() map[string]interface{} {
 }
 
 func (t *TodoTool) Call(input map[string]interface{}) (interface{}, error) {
+	if t.state == nil {
+		t.state = sdk.NewTodoState()
+	}
+
+	mutated := false
 	defer func() {
-		if t.audit != nil && t.state != nil {
+		if mutated && t.audit != nil && t.state != nil {
 			t.audit.LogEvent(audit.Event{
 				Type: audit.TodoEvent,
 				Todo: t.state.GetTasks(),
@@ -93,10 +98,14 @@ func (t *TodoTool) Call(input map[string]interface{}) (interface{}, error) {
 	case "add":
 		taskDesc, _ := input["task"].(string)
 		status, _ := input["status"].(string)
+		if !isValidTaskStatus(status) {
+			return nil, fmt.Errorf("invalid status %q: must be one of pending, in_progress, completed, blocked", status)
+		}
 		task, err := t.state.Add(taskDesc, status)
 		if err != nil {
 			return nil, err
 		}
+		mutated = true
 
 		return fmt.Sprintf("Added task %s: %s (Status: %s)", task.ID, task.Description, task.Status), nil
 
@@ -104,10 +113,14 @@ func (t *TodoTool) Call(input map[string]interface{}) (interface{}, error) {
 		id, _ := input["id"].(string)
 		taskDesc, _ := input["task"].(string)
 		status, _ := input["status"].(string)
+		if !isValidTaskStatus(status) {
+			return nil, fmt.Errorf("invalid status %q: must be one of pending, in_progress, completed, blocked", status)
+		}
 		task, err := t.state.Update(id, taskDesc, status)
 		if err != nil {
 			return nil, err
 		}
+		mutated = true
 
 		return fmt.Sprintf("Updated task %s: %s (Status: %s)", task.ID, task.Description, task.Status), nil
 
@@ -117,6 +130,7 @@ func (t *TodoTool) Call(input map[string]interface{}) (interface{}, error) {
 		if err != nil {
 			return nil, err
 		}
+		mutated = true
 
 		return fmt.Sprintf("Removed task %s", id), nil
 
@@ -125,6 +139,7 @@ func (t *TodoTool) Call(input map[string]interface{}) (interface{}, error) {
 
 	case "reset":
 		t.state.Reset()
+		mutated = true
 
 		return "Todo list has been reset.", nil
 

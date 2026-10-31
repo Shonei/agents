@@ -167,3 +167,25 @@ func TestConvertResponse_MergesNestedAndCandidateURLContextMetadata(t *testing.T
 		{URL: "https://example.com/current-shape", Status: "URL_RETRIEVAL_STATUS_SUCCESS"},
 	}, grounding.RetrievedURLs)
 }
+
+func TestEmbeddingOptions(t *testing.T) {
+	req := &EmbedContentRequest{
+		Content: &Content{
+			Parts: []Part{{Text: "hello"}},
+		},
+		OutputDimension: 768,
+	}
+
+	opts := []EmbeddingOption{
+		WithTaskType(TaskTypeRetrievalDocument),
+		WithTitle("README.md - Intro"),
+	}
+	for _, opt := range opts {
+		opt(req)
+	}
+
+	assert.Equal(t, TaskTypeRetrievalDocument, req.TaskType)
+	assert.Equal(t, "README.md - Intro", req.Title)
+	assert.Equal(t, 768, req.OutputDimension)
+}
+

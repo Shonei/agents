@@ -3,12 +3,15 @@ package sdk
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
 	"text/template"
 	"time"
 	"unicode"
+
+	"github.com/Shonei/agents/pkg/utils"
 )
 
 // SystemPromptBuilder is a type passed to a go template that includes helper functions for building system prompts
@@ -39,7 +42,7 @@ func (s *SystemPromptBuilder) Shell() string {
 }
 
 func (s *SystemPromptBuilder) DirList(depth int) string {
-	dirs, err := listDir(".", depth, depth)
+	dirs, err := listDir(".", depth)
 	if err != nil {
 		return ""
 	}
@@ -128,20 +131,6 @@ func RenderPrompt(prompt string, tools []AITool) (string, error) {
 		}
 	}
 
-	if len(contributors) == 0 {
-		pt, err := template.New("system_prompt").Parse(prompt)
-		if err != nil {
-			return "", fmt.Errorf("failed to parse prompt: %w", err)
-		}
-
-		var b strings.Builder
-		if err := pt.Execute(&b, builder); err != nil {
-			return "", fmt.Errorf("failed to render prompt: %w", err)
-		}
-
-		return b.String(), nil
-	}
-
 	// Build existing names map to prevent shadowing SystemPromptBuilder methods/fields
 	builderType := reflect.TypeOf(&SystemPromptBuilder{})
 	existingNames := make(map[string]bool)
@@ -194,7 +183,7 @@ func RenderPrompt(prompt string, tools []AITool) (string, error) {
 	}
 
 	var b strings.Builder
-	if err := pt.Execute(&b, nil); err != nil {
+	if err := pt.Execute(&b, builder); err != nil {
 		return "", fmt.Errorf("failed to render prompt: %w", err)
 	}
 
@@ -211,7 +200,7 @@ func Capitalize(s string) string {
 	return string(r)
 }
 
-func listDir(dir string, depth int, maxDepth int) ([]string, error) {
+func listDir(dir string, depth int) ([]string, error) {
 	if depth < 0 {
 		return nil, fmt.Errorf("invalid depth: %d", depth)
 	}
@@ -227,9 +216,20 @@ func listDir(dir string, depth int, maxDepth int) ([]string, error) {
 
 	result := make([]string, 0, len(entries))
 	for _, entry := range entries {
+		relPath := entry.Name()
+		if dir != "." {
+			relPath = filepath.Join(dir, entry.Name())
+		}
+
 		if entry.IsDir() {
-			if depth < maxDepth {
-				subEntries, err := listDir(entry.Name(), depth-1, maxDepth)
+			if utils.ShouldSkipDir(entry.Name()) {
+				continue
+			}
+
+			result = append(result, relPath+"/")
+
+			if depth > 1 {
+				subEntries, err := listDir(relPath, depth-1)
 				if err != nil {
 					return nil, err
 				}
@@ -239,7 +239,7 @@ func listDir(dir string, depth int, maxDepth int) ([]string, error) {
 			continue
 		}
 
-		result = append(result, entry.Name())
+		result = append(result, relPath)
 	}
 
 	return result, nil

@@ -44,6 +44,14 @@ func TestDeleteFileToolIgnoreMissing(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Contains(t, result, "File already absent:")
+
+	nestedMissing := filepath.Join(root, "nonexistent", "dir", "missing.md")
+	result, err = tool.Call(map[string]interface{}{
+		"path":           nestedMissing,
+		"ignore_missing": true,
+	})
+	require.NoError(t, err)
+	assert.Contains(t, result, "File already absent:")
 }
 
 func TestDeleteFileToolRefusesDirectories(t *testing.T) {

@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/svent/sift/gitignore"
 )
@@ -47,6 +49,37 @@ var SkipDirs = map[string]bool{
 	"Pods":          true,
 	".dart_tool":    true,
 	".pub-cache":    true,
+}
+
+// ShouldSkipDir reports whether a directory name matches SkipDirs (including glob patterns like "*.egg-info").
+func ShouldSkipDir(name string) bool {
+	if SkipDirs[name] {
+		return true
+	}
+
+	if strings.HasSuffix(name, ".egg-info") {
+		return true
+	}
+
+	return false
+}
+
+// TruncateUTF8 slices s to at most maxBytes bytes without splitting a
+// multi-byte UTF-8 rune at the boundary.
+func TruncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+
+	if len(s) <= maxBytes {
+		return s
+	}
+
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+
+	return s[:maxBytes]
 }
 
 type File struct {
@@ -137,7 +170,7 @@ func CollectFiles(fullPath string, dryRun bool) ([]File, error) {
 		}
 
 		if entry.IsDir() {
-			if SkipDirs[entry.Name()] {
+			if ShouldSkipDir(entry.Name()) {
 				return filepath.SkipDir
 			}
 
@@ -157,18 +190,18 @@ func CollectFiles(fullPath string, dryRun bool) ([]File, error) {
 			return relErr
 		}
 
-		if dryRun {
-			files = append(files, File{Path: filepath.ToSlash(rel), Content: ""})
-
-			return nil
-		}
-
 		isBin, binErr := isBinaryFileInRoot(root, rel)
 		if binErr != nil {
 			return fmt.Errorf("failed to detect binary file %s: %w", path, binErr)
 		}
 
 		if isBin {
+			return nil
+		}
+
+		if dryRun {
+			files = append(files, File{Path: filepath.ToSlash(rel), Content: ""})
+
 			return nil
 		}
 

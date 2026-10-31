@@ -49,6 +49,14 @@ Here is the file structure:
 {{ DirList 1 }}
 ```
 
+### `{{ RepoContext }}`
+Discovers and embeds repository instruction files from the current working directory (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.github/copilot-instructions.md`, etc.), wrapped in `<repo_context>` tags.
+
+**Example:**
+```
+{{ RepoContext }}
+```
+
 ### `{{ Plan }}`
 Returns the current global plan state, if any. Available when the agent has the `plan` tool enabled.
 

@@ -14,7 +14,9 @@ import (
 	"github.com/Shonei/agents/pkg/utils"
 )
 
-type GitCheckoutPRTool struct{}
+type GitCheckoutPRTool struct {
+	requireConfirmation bool
+}
 
 func (t *GitCheckoutPRTool) Name() string {
 	return "git_checkout_pr"
@@ -24,7 +26,11 @@ func (t *GitCheckoutPRTool) Description() string {
 	return "Clones the given GitHub repository over SSH, fetches the requested pull request branch and checks it out locally. By default the repo is cloned into a fresh temporary directory; pass `clone_path` to clone into a specific folder instead (the directory will be created if missing and must be empty if it already exists). Returns the absolute path to the cloned working tree so the agent can use existing tools (e.g. list_dir, view_file, bash) to inspect the code, run tests, or execute linters."
 }
 
-func (t *GitCheckoutPRTool) Init(_ map[string]string, _ *config.ConfigFactory) {
+func (t *GitCheckoutPRTool) Init(config map[string]string, _ *config.ConfigFactory) {
+	t.requireConfirmation = true
+	if val, ok := config["require_confirmation"]; ok && val == "false" {
+		t.requireConfirmation = false
+	}
 }
 
 func (t *GitCheckoutPRTool) InputSchema() map[string]interface{} {
@@ -65,47 +71,63 @@ func (t *GitCheckoutPRTool) Call(input map[string]interface{}) (interface{}, err
 		return nil, err
 	}
 
-	if in.Owner == "" || in.Repo == "" || in.PRNumber == 0 {
-		return nil, sdk.NewAIError("owner, repo, and pr_number are required")
+	if in.Owner == "" || in.Repo == "" || in.PRNumber <= 0 {
+		return nil, sdk.NewAIError("owner, repo, and a positive pr_number are required")
+	}
+
+	if !isSafeGitIdentifier(in.Owner) || !isSafeGitIdentifier(in.Repo) {
+		return nil, sdk.NewAIError("invalid owner or repo identifier")
 	}
 
 	branchName := fmt.Sprintf("pr-%d", in.PRNumber)
 	sshURL := fmt.Sprintf("git@github.com:%s/%s.git", in.Owner, in.Repo)
 
-	cloneDir, createdDir, err := resolveClonePath(in.ClonePath, in.Owner, in.Repo, in.PRNumber)
+	cloneDir, needsCreate, err := resolveClonePath(in.ClonePath)
 	if err != nil {
 		return nil, err
 	}
 
-	color.New(color.FgYellow, color.Bold).Println("\nYou are about to clone and checkout the following PR:")
-	color.Cyan("  repo:   %s/%s", in.Owner, in.Repo)
-	color.Cyan("  pr:     #%d", in.PRNumber)
-	color.Cyan("  branch: %s", branchName)
-	color.Cyan("  ssh:    %s", sshURL)
-	if cloneDir != "" {
-		color.Cyan("  path:   %s", cloneDir)
-	} else {
-		color.Cyan("  path:   <temp dir>")
-	}
-	answer, _ := utils.AskUserConfirmation()
-	switch answer {
-	case utils.ToolExecutionYes:
-		// continue
-	case utils.ToolExecutionSkip:
-		return map[string]interface{}{
-			"status":  "skipped",
-			"message": "PR checkout was skipped by the user.",
-		}, nil
-	case utils.ToolExecutionAbort:
-		utils.NewExitError().WithMessage("tool execution aborted by user").Done()
-	case utils.ToolExecutionUnknown:
-		utils.NewExitError().WithMessage("unknown user choice").Done()
+	if t.requireConfirmation {
+		color.New(color.FgYellow, color.Bold).Println("\nYou are about to clone and checkout the following PR:")
+		color.Cyan("  repo:   %s/%s", in.Owner, in.Repo)
+		color.Cyan("  pr:     #%d", in.PRNumber)
+		color.Cyan("  branch: %s", branchName)
+		color.Cyan("  ssh:    %s", sshURL)
+		if cloneDir != "" {
+			color.Cyan("  path:   %s", cloneDir)
+		} else {
+			color.Cyan("  path:   <temp dir>")
+		}
+		answer, err := utils.AskUserConfirmation()
+		if err != nil {
+			return nil, fmt.Errorf("failed to read user confirmation: %w", err)
+		}
+		switch answer {
+		case utils.ToolExecutionYes:
+			// continue
+		case utils.ToolExecutionSkip:
+			return map[string]interface{}{
+				"status":  "skipped",
+				"message": "PR checkout was skipped by the user.",
+			}, nil
+		case utils.ToolExecutionAbort:
+			utils.NewExitError().WithMessage("tool execution aborted by user").Done()
+		case utils.ToolExecutionUnknown:
+			utils.NewExitError().WithMessage("unknown user choice").Done()
+		}
 	}
 
-	if cloneDir == "" {
+	createdDir := false
+	switch {
+	case cloneDir == "":
 		cloneDir, err = os.MkdirTemp("", fmt.Sprintf("agents-%s-%s-pr-%d-*", in.Owner, in.Repo, in.PRNumber))
 		if err != nil {
 			return nil, sdk.NewAIError(fmt.Sprintf("failed to create temp directory: %v", err)).WithReason(err)
+		}
+		createdDir = true
+	case needsCreate:
+		if mkErr := os.MkdirAll(cloneDir, 0o750); mkErr != nil {
+			return nil, sdk.NewAIError(fmt.Sprintf("failed to create clone_path %q: %v", cloneDir, mkErr)).WithReason(mkErr)
 		}
 		createdDir = true
 	}
@@ -147,12 +169,26 @@ func (t *GitCheckoutPRTool) Call(input map[string]interface{}) (interface{}, err
 	}, nil
 }
 
+func isSafeGitIdentifier(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+
+	for _, r := range s {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' && r != '_' && r != '.' {
+			return false
+		}
+	}
+
+	return true
+}
+
 // resolveClonePath validates a user-supplied clone destination and returns its
-// absolute form. The returned createdDir flag indicates whether the path is
-// safe to remove on failure (true when we own the directory because it did not
-// previously exist). An empty returned path means the caller should fall back
-// to creating a temporary directory.
-func resolveClonePath(raw, owner, repo string, prNumber int) (string, bool, error) {
+// absolute form. The returned needsCreate flag indicates whether the directory
+// does not yet exist and should be created after user confirmation. An empty
+// returned path means the caller should fall back to creating a temporary
+// directory.
+func resolveClonePath(raw string) (string, bool, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", false, nil
@@ -202,9 +238,6 @@ func resolveClonePath(raw, owner, repo string, prNumber int) (string, bool, erro
 		parent := filepath.Dir(expanded)
 		if _, perr := os.Stat(parent); perr != nil {
 			return "", false, sdk.NewAIError(fmt.Sprintf("parent directory %q for clone_path does not exist: %v", parent, perr)).WithReason(perr)
-		}
-		if mkErr := os.MkdirAll(expanded, 0o755); mkErr != nil {
-			return "", false, sdk.NewAIError(fmt.Sprintf("failed to create clone_path %q: %v", expanded, mkErr)).WithReason(mkErr)
 		}
 
 		return expanded, true, nil

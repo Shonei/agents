@@ -90,7 +90,7 @@ func (d *DeleteFileTool) Call(input map[string]interface{}) (interface{}, error)
 	info, err := os.Lstat(toolInput.FilePath)
 	if err != nil {
 		if os.IsNotExist(err) && toolInput.IgnoreMissing {
-			if err := ensureDeletePathWithinRoot(toolInput.FilePath, allowedRoot, true); err != nil {
+			if err := ensureDeletePathWithinRoot(toolInput.FilePath, allowedRoot); err != nil {
 				return "", err
 			}
 
@@ -102,7 +102,7 @@ func (d *DeleteFileTool) Call(input map[string]interface{}) (interface{}, error)
 	if info.IsDir() {
 		return "", sdk.NewAIError("delete_file refuses to delete directories")
 	}
-	if err := ensureDeletePathWithinRoot(toolInput.FilePath, allowedRoot, true); err != nil {
+	if err := ensureDeletePathWithinRoot(toolInput.FilePath, allowedRoot); err != nil {
 		return "", err
 	}
 
@@ -110,7 +110,10 @@ func (d *DeleteFileTool) Call(input map[string]interface{}) (interface{}, error)
 		color.New(color.FgYellow, color.Bold).Println("\nYou are about to delete the following file:")
 		color.Cyan("  %s", toolInput.FilePath)
 
-		answer, _ := utils.AskUserConfirmation()
+		answer, err := utils.AskUserConfirmation()
+		if err != nil {
+			return "", fmt.Errorf("failed to read user confirmation: %w", err)
+		}
 		switch answer {
 		case utils.ToolExecutionYes:
 			// continue
@@ -133,24 +136,43 @@ func (d *DeleteFileTool) Call(input map[string]interface{}) (interface{}, error)
 	return fmt.Sprintf("<exitcode>0</exitcode><output>File deleted: %s</output>", toolInput.FilePath), nil
 }
 
-func ensureDeletePathWithinRoot(path, root string, requireExistingParent bool) error {
+func ensureDeletePathWithinRoot(path, root string) error {
 	rootReal, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return fmt.Errorf("failed to resolve delete allowed_root: %w", err)
 	}
-	parent := filepath.Dir(path)
-	parentReal := parent
-	if requireExistingParent {
-		parentReal, err = filepath.EvalSymlinks(parent)
-		if err != nil {
-			return fmt.Errorf("failed to resolve file parent before delete: %w", err)
-		}
+	parentReal, err := resolveExistingParent(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("failed to resolve file parent before delete: %w", err)
 	}
 	if !isPathWithinRoot(path, root) || !isPathWithinRoot(parentReal, rootReal) {
 		return sdk.NewAIError(fmt.Sprintf("delete_file refuses to delete outside allowed_root %s", root))
 	}
 
 	return nil
+}
+
+func resolveExistingParent(parent string) (string, error) {
+	cur := parent
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			rel, relErr := filepath.Rel(cur, parent)
+			if relErr != nil {
+				return "", relErr
+			}
+
+			return filepath.Clean(filepath.Join(resolved, rel)), nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		next := filepath.Dir(cur)
+		if next == cur {
+			return "", err
+		}
+		cur = next
+	}
 }
 
 func isPathWithinRoot(path, root string) bool {

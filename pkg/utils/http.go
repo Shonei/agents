@@ -219,12 +219,16 @@ func (h *HTTPRequest) Do() error {
 
 	if resp.StatusCode/100 != 2 {
 		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
 
 		if h.retry != nil {
 			after, shouldRetry := h.retry(h.attempt, resp)
 			if shouldRetry {
-				// sleep for the specified time
-				time.Sleep(time.Duration(after) * time.Second)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(time.Duration(after) * time.Second):
+				}
 
 				return h.Do()
 			}
@@ -232,10 +236,10 @@ func (h *HTTPRequest) Do() error {
 
 		msg := strings.TrimSpace(string(b))
 		if msg != "" {
-			return fmt.Errorf("http %s %s: status %d: %s", method, h.URL, resp.StatusCode, msg)
+			return fmt.Errorf("http %s %s: status %d: %s", method, fullUrl, resp.StatusCode, msg)
 		}
 
-		return fmt.Errorf("http %s %s: status %d", method, h.URL, resp.StatusCode)
+		return fmt.Errorf("http %s %s: status %d", method, fullUrl, resp.StatusCode)
 	}
 
 	if h.ResponseInto == nil {

@@ -10,6 +10,7 @@ import (
 	"github.com/Shonei/agents/pkg/sdk"
 	"github.com/Shonei/agents/pkg/sdk/audit"
 	"github.com/Shonei/agents/pkg/sdk/tools"
+	"github.com/Shonei/agents/pkg/sdk/tools/browser"
 	"github.com/Shonei/agents/pkg/utils"
 )
 
@@ -65,6 +66,8 @@ func (a *engage) createLogger() audit.Logger {
 }
 
 func (a *engage) Run(cmd *cobra.Command, args []string) {
+	defer browser.Close()
+
 	a.configFactory.LoadConfig()
 
 	a.planState = sdk.NewPlanState()
@@ -104,6 +107,13 @@ func (a *engage) buildAgent(agent config.Agent, auditLogger audit.Logger, silent
 		aiSDK.SetQuiet(true)
 	}
 
+	type pendingSubAgent struct {
+		tool *agentTool
+		cfg  config.Agent
+	}
+
+	var pendingSubAgents []pendingSubAgent
+
 	for _, toolName := range agent.Tools {
 		if toolName.Config == nil {
 			toolName.Config = make(map[string]string)
@@ -134,29 +144,28 @@ func (a *engage) buildAgent(agent config.Agent, auditLogger audit.Logger, silent
 			continue
 		}
 
-		// Check if the tool is another agent
-		if subAgentConfig := a.configFactory.GetAgent(toolName.Name); subAgentConfig.Model != "" {
+		// Check if the tool is another configured agent
+		if subAgentConfig, ok := a.configFactory.Config.Agents[toolName.Name]; ok && subAgentConfig.Model != "" {
 			if depth >= 3 {
 				fmt.Printf("Warning: Skipping agent tool '%s' to prevent excessive recursion (depth >= 3)\n", toolName.Name)
 
 				continue
 			}
 
-			// Create a new logger for the sub-agent so it gets its own session
-			subLogger := a.createLogger()
-			subAgent := a.buildAgent(subAgentConfig, subLogger, false, depth+1, aiAudit.SessionID())
-
-			agentTool := &agentTool{
-				agent:       subAgent,
+			at := &agentTool{
 				name:        toolName.Name,
 				description: subAgentConfig.Description,
 			}
 
-			if agentTool.description == "" {
-				agentTool.description = fmt.Sprintf("An AI agent specialized in %s", toolName.Name)
+			if at.description == "" {
+				at.description = fmt.Sprintf("An AI agent specialized in %s", toolName.Name)
 			}
 
-			aiSDK.RegisterTool(agentTool)
+			aiSDK.RegisterTool(at)
+			pendingSubAgents = append(pendingSubAgents, pendingSubAgent{
+				tool: at,
+				cfg:  subAgentConfig,
+			})
 
 			continue
 		}
@@ -164,19 +173,25 @@ func (a *engage) buildAgent(agent config.Agent, auditLogger audit.Logger, silent
 		utils.NewExitError().WithMessage(fmt.Sprintf("unsupported tool: %s", toolName.Name)).Done()
 	}
 
+	var rendered string
 	if agent.SystemPrompts != "" {
-		rendered, err := sdk.RenderPrompt(agent.SystemPrompts, aiSDK.Tools())
+		var err error
+		rendered, err = sdk.RenderPrompt(agent.SystemPrompts, aiSDK.Tools())
 		if err != nil {
 			utils.NewExitError().WithMessage("failed to render prompt").WithReason(err).Done()
 		}
 
-		if silentPrompt {
-			aiSDK.SetSystemPromptSilent(rendered)
-		} else {
-			tools, serverTools := aiSDK.ConfiguredToolNames()
-			aiAudit.User(rendered, parentSessionID, tools, serverTools)
-			aiSDK.SetSystemPromptSilent(rendered)
-		}
+		aiSDK.SetSystemPromptSilent(rendered)
+	}
+
+	if !silentPrompt {
+		toolNames, serverToolNames := aiSDK.ConfiguredToolNames()
+		aiAudit.User(rendered, parentSessionID, toolNames, serverToolNames)
+	}
+
+	for _, p := range pendingSubAgents {
+		subLogger := a.createLogger()
+		p.tool.agent = a.buildAgent(p.cfg, subLogger, false, depth+1, aiAudit.SessionID())
 	}
 
 	return aiSDK

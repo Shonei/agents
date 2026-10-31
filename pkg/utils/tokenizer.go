@@ -22,6 +22,20 @@ type Artifact struct {
 
 func Extract(s string) ([]Artifact, error) {
 	artifacts := make([]Artifact, 0, 128)
+	tokenizer := NewTokenizer(s)
+
+	for {
+		tok, err := tokenizer.NextToken()
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+
+			return nil, err
+		}
+
+		artifacts = append(artifacts, tok)
+	}
 
 	return artifacts, nil
 }
@@ -114,7 +128,7 @@ func (t *Tokenizer) text() (string, error) {
 		return string(t.input[startPos:i]), nil
 	}
 
-	return "", fmt.Errorf("no text found at possition %d", t.pos)
+	return "", fmt.Errorf("no text found at position %d", t.pos)
 }
 
 func (t *Tokenizer) artefact() (Artifact, error) {
@@ -129,26 +143,28 @@ func (t *Tokenizer) artefact() (Artifact, error) {
 		}
 	}
 
-	return Artifact{}, fmt.Errorf("no artefact found at possition %d", t.pos)
+	return Artifact{}, fmt.Errorf("no artefact found at position %d", t.pos)
 }
 
 // parsesArtefact will turn a string like this <artefact name="travel-agent-upsert.json" contentType="application/json">
 // into an Artifact
 func (t *Tokenizer) parseArtefact(input string) (Artifact, error) {
 	if len(input) < 2 {
-		return Artifact{}, fmt.Errorf("invalid code artefact artefact: %s", input)
+		return Artifact{}, fmt.Errorf("invalid code artefact: %s", input)
 	}
 
 	artefactType := ArtefactTypeCodeStart
-
-	// part 1 is the tag name and right now we only have 1 called artefact so we disregard it
-	parts := strings.Split(input, " ")
 
 	switch input[1] {
 	case '/':
 		artefactType = ArtefactTypeCodeEnd
 	default:
 	}
+
+	trimmed := strings.TrimSuffix(strings.TrimPrefix(input, "<"), ">")
+
+	// part 1 is the tag name and right now we only have 1 called artefact so we disregard it
+	parts := strings.Split(trimmed, " ")
 
 	metadata := map[string]string{}
 	for _, p := range parts[1:] {

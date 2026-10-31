@@ -70,6 +70,22 @@ func (s *Storage) AddDocument(d *Document) error {
 	return nil
 }
 
+func isSafeMetaKey(key string) bool {
+	if key == "" {
+		return false
+	}
+
+	for _, r := range key {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.' {
+			continue
+		}
+
+		return false
+	}
+
+	return true
+}
+
 func (s *Storage) MetaSearch(m map[string]string, store string) ([]Document, error) {
 	if len(m) == 0 {
 		return nil, fmt.Errorf("no meta provided")
@@ -86,6 +102,10 @@ func (s *Storage) MetaSearch(m map[string]string, store string) ([]Document, err
 	conditions := make([]string, 0, len(m)+1)
 
 	for key, value := range m {
+		if !isSafeMetaKey(key) {
+			return nil, fmt.Errorf("invalid metadata key %q", key)
+		}
+
 		conditions = append(conditions, fmt.Sprintf("json_extract_string(meta, '$.%s') = ?", key))
 		args = append(args, value)
 	}
@@ -160,9 +180,11 @@ func (s *Storage) ListStores() ([]Store, error) {
 }
 
 func (s *Storage) DeleteStore(store string) error {
-	_, err := s.goquDB.Exec("DELETE FROM documents WHERE document_store = ?", store)
+	if _, err := s.goquDB.Exec("DELETE FROM documents WHERE document_store = ?", store); err != nil {
+		return fmt.Errorf("failed to delete store %q: %w", store, err)
+	}
 
-	return err
+	return nil
 }
 
 func (s *Storage) Search(searchVec []float32, store string, limit int) ([]Document, error) {
@@ -174,10 +196,10 @@ func (s *Storage) Search(searchVec []float32, store string, limit int) ([]Docume
 		return []Document{}, nil
 	}
 
-	selectQuery := `SELECT  meta, content, vec, document_store, array_distance(vec, ?::FLOAT[%d]) AS distance
+	selectQuery := `SELECT meta, content, vec, document_store, array_cosine_distance(vec, ?::FLOAT[%d]) AS distance
 		FROM documents
 		WHERE document_store = ?
-		ORDER BY array_distance(vec, ?::FLOAT[%d]) ASC
+		ORDER BY array_cosine_distance(vec, ?::FLOAT[%d]) ASC
 		LIMIT ?;`
 
 	stmt := fmt.Sprintf(selectQuery, s.vecSize, s.vecSize)

@@ -23,12 +23,7 @@ func (t *GithubPRDiffTool) Description() string {
 }
 
 func (t *GithubPRDiffTool) Init(_ map[string]string, c *config.ConfigFactory) {
-	token := c.GetGitHubToken()
-	if token != "" {
-		t.client = github.NewClient(nil).WithAuthToken(token)
-	} else {
-		t.client = github.NewClient(nil)
-	}
+	t.client = newGitHubClient(c)
 }
 
 func (t *GithubPRDiffTool) InputSchema() map[string]interface{} {
@@ -64,8 +59,8 @@ func (t *GithubPRDiffTool) Call(input map[string]interface{}) (interface{}, erro
 		return nil, err
 	}
 
-	if in.Owner == "" || in.Repo == "" || in.PRNumber == 0 {
-		return nil, sdk.NewAIError("owner, repo, and pr_number are required")
+	if in.Owner == "" || in.Repo == "" || in.PRNumber <= 0 {
+		return nil, sdk.NewAIError("owner, repo, and a positive pr_number are required")
 	}
 
 	if t.client == nil {

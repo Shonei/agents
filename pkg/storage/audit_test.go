@@ -2,7 +2,6 @@ package storage
 
 import (
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -13,18 +12,7 @@ import (
 )
 
 func TestAuditStorage(t *testing.T) {
-	cwd, err := os.Getwd()
-	require.NoError(t, err)
-
-	dbPath := filepath.Join(cwd, "testfiles/audit_test.db")
-
-	_, err = os.Stat(dbPath)
-	if os.IsNotExist(err) {
-		err := os.MkdirAll(filepath.Dir(dbPath), 0o700)
-		require.NoError(t, err)
-	} else {
-		_ = os.Remove(dbPath)
-	}
+	dbPath := filepath.Join(t.TempDir(), "audit_test.db")
 
 	store, err := NewStorage(dbPath)
 	require.NoError(t, err)
@@ -110,5 +98,19 @@ func TestAuditStorage(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, found)
 		assert.Equal(t, map[string]any{}, event.Payload)
+
+		err = store.SaveEvent("event-3", sessionID, eventType, content, []byte("null"))
+		require.NoError(t, err)
+
+		var nullEvent Event
+		found, err = store.goquDB.From("audit_events").Where(goqu.Ex{"id": "event-3"}).ScanStruct(&nullEvent)
+		require.NoError(t, err)
+		assert.True(t, found)
+		assert.Equal(t, map[string]any{}, nullEvent.Payload)
+	})
+
+	t.Run("GetAuditSession_EmptyID", func(t *testing.T) {
+		_, err := store.GetAuditSession("")
+		require.Error(t, err)
 	})
 }

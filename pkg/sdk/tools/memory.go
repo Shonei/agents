@@ -24,6 +24,10 @@ func (m *MemoryTool) Description() string {
 }
 
 func (m *MemoryTool) Init(_ map[string]string, c *config.ConfigFactory) {
+	if c == nil {
+		return
+	}
+
 	m.store = c.GetDB()
 	geminiKey := c.GetGeminiAPIKey()
 	m.gemini = gemini.NewAgent(
@@ -61,6 +65,10 @@ type MemoryToolInput struct {
 }
 
 func (m *MemoryTool) Call(input map[string]interface{}) (interface{}, error) {
+	if m.store == nil || m.gemini == nil {
+		return "", sdk.NewAIError("memory tool is not initialized or db_path is not configured")
+	}
+
 	var in MemoryToolInput
 	if err := mapstruct(input, &in); err != nil {
 		return "", err
@@ -85,7 +93,7 @@ func (m *MemoryTool) Call(input map[string]interface{}) (interface{}, error) {
 }
 
 func (m *MemoryTool) storeContent(content string) (string, error) {
-	vec, err := m.gemini.Embedding(content)
+	vec, err := m.gemini.Embedding(content, gemini.WithTaskType(gemini.TaskTypeRetrievalDocument))
 	if err != nil {
 		return "", fmt.Errorf("failed to create embedding for content: %w", err)
 	}
@@ -107,7 +115,7 @@ func (m *MemoryTool) storeContent(content string) (string, error) {
 }
 
 func (m *MemoryTool) retrieveContent(query string) (interface{}, error) {
-	vec, err := m.gemini.Embedding(query)
+	vec, err := m.gemini.Embedding(query, gemini.WithTaskType(gemini.TaskTypeRetrievalQuery))
 	if err != nil {
 		return "", fmt.Errorf("failed to create embedding for query: %w", err)
 	}

@@ -18,7 +18,7 @@ func (t *TimeTool) Description() string {
 	return "Returns the current date and time."
 }
 
-func (t *TimeTool) Init(config map[string]string, _ *config.ConfigFactory) {
+func (t *TimeTool) Init(_ map[string]string, _ *config.ConfigFactory) {
 }
 
 func (t *TimeTool) InputSchema() map[string]interface{} {

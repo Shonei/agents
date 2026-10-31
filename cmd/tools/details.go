@@ -43,6 +43,15 @@ func (d *detailsCommand) Run(cmd *cobra.Command, args []string) {
 	}
 
 	if foundTool == nil {
+		for _, st := range tools.ServerTools() {
+			if st.Name() == toolName {
+				fmt.Printf("Tool: %s\n\n", st.Name())
+				fmt.Printf("Description:\nServer-side tool executed natively by the model provider.\n")
+
+				return
+			}
+		}
+
 		utils.NewExitError().WithMessage(fmt.Sprintf("tool not found: %s. Available tools: %s", toolName, strings.Join(tools.ToolNames(), ", "))).Done()
 	}
 

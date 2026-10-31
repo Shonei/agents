@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -80,6 +81,10 @@ func (s *Storage) ListAuditSessions(limit int) ([]AuditSessionSummary, error) {
 // trailing salt is unique. `agents context list` therefore shows the salt as
 // the session handle.
 func (s *Storage) GetAuditSession(id string) (*AuditSession, error) {
+	if strings.TrimSpace(id) == "" {
+		return nil, fmt.Errorf("session id is required")
+	}
+
 	var rows []AuditSession
 
 	query := `SELECT id, session_hash, system_prompt, tools, server_tools, parent_session_id, created_at
@@ -116,7 +121,7 @@ func (s *Storage) GetAuditEvents(sessionID string) ([]AuditEvent, error) {
 	query := `SELECT id, session_id, type, content, CAST(payload AS VARCHAR) AS payload, created_at
 	          FROM audit_events
 	          WHERE session_id = ?
-	          ORDER BY created_at ASC`
+	          ORDER BY created_at ASC, rowid ASC`
 
 	var rows []AuditEvent
 	if err := s.goquDB.ScanStructs(&rows, query, sessionID); err != nil {

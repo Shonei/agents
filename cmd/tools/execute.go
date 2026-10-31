@@ -10,11 +10,22 @@ import (
 	"github.com/Shonei/agents/pkg/config"
 	"github.com/Shonei/agents/pkg/sdk"
 	"github.com/Shonei/agents/pkg/sdk/tools"
+	"github.com/Shonei/agents/pkg/sdk/tools/browser"
 	"github.com/Shonei/agents/pkg/utils"
 )
 
 type executeCommand struct {
 	configFactory *config.ConfigFactory
+}
+
+func localToolNames() []string {
+	all := tools.Tools()
+	names := make([]string, 0, len(all))
+	for _, t := range all {
+		names = append(names, t.Name())
+	}
+
+	return names
 }
 
 // NewExecuteCommand implements the `agents tools execute <tool_name> <params>...` command.
@@ -33,9 +44,9 @@ Parameters are specified as key:value pairs. For nested maps, use dot notation i
 Examples:
   agents tools execute fetch_url url:https://example.com
   agents tools execute view_file path:./README.md
-  agents tools execute view_file path:./file.go view_range.0:1 view_range.1:10
+  agents tools execute view_file path:./file.go offset:1 limit:10
 
-Available tools: ` + strings.Join(tools.ToolNames(), ", "),
+Available tools: ` + strings.Join(localToolNames(), ", "),
 		Run:  e.Run,
 		Args: cobra.MinimumNArgs(1),
 	}
@@ -45,6 +56,8 @@ Available tools: ` + strings.Join(tools.ToolNames(), ", "),
 
 // Run executes the tool with the parsed parameters.
 func (e *executeCommand) Run(cmd *cobra.Command, args []string) {
+	defer browser.Close()
+
 	e.configFactory.LoadConfig()
 
 	toolName := args[0]
@@ -60,7 +73,7 @@ func (e *executeCommand) Run(cmd *cobra.Command, args []string) {
 	}
 
 	if foundTool == nil {
-		utils.NewExitError().WithMessage(fmt.Sprintf("tool not found: %s. Available tools: %s", toolName, strings.Join(tools.ToolNames(), ", "))).Done()
+		utils.NewExitError().WithMessage(fmt.Sprintf("tool not found: %s. Available tools: %s", toolName, strings.Join(localToolNames(), ", "))).Done()
 	}
 
 	input := parseParams(params)

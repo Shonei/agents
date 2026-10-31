@@ -54,6 +54,9 @@ func FetchURL(opts FetchOptions) (*FetchResult, error) {
 	if opts.URL == "" {
 		return nil, fmt.Errorf("url is required")
 	}
+	if !strings.HasPrefix(opts.URL, "http://") && !strings.HasPrefix(opts.URL, "https://") {
+		return nil, fmt.Errorf("url must start with http:// or https://")
+	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = 45 * time.Second
 	}
@@ -61,6 +64,12 @@ func FetchURL(opts FetchOptions) (*FetchResult, error) {
 		opts.Wait = WaitLoad
 	}
 	wait := strings.ToLower(opts.Wait)
+	switch wait {
+	case WaitDOMContentLoaded, WaitLoad, WaitNetworkIdle:
+	default:
+		return nil, fmt.Errorf("invalid wait mode %q (expected domcontentloaded, load, or networkidle)", opts.Wait)
+	}
+
 	headless := false
 	if opts.Headless != nil {
 		headless = *opts.Headless
@@ -99,8 +108,6 @@ func FetchURL(opts FetchOptions) (*FetchResult, error) {
 			chromedp.Navigate(opts.URL),
 			chromedp.Sleep(750*time.Millisecond),
 		)
-	default:
-		return nil, fmt.Errorf("invalid wait mode %q (expected domcontentloaded, load, or networkidle)", opts.Wait)
 	}
 
 	if opts.WaitForSelector != "" {
@@ -116,6 +123,10 @@ func FetchURL(opts FetchOptions) (*FetchResult, error) {
 	)
 
 	if err := chromedp.Run(runCtx, actions...); err != nil {
+		if current.ctx.Err() != nil {
+			closeSessionLocked()
+		}
+
 		return nil, fmt.Errorf("failed to render page: %w", err)
 	}
 	if finalURL == "" {
@@ -127,19 +138,31 @@ func FetchURL(opts FetchOptions) (*FetchResult, error) {
 		FinalURL:     finalURL,
 		Title:        title,
 		HTML:         html,
-		Wait:         opts.Wait,
+		Wait:         wait,
 	}, nil
 }
 
-func getSession(headless bool) (*chromeSession, error) {
-	if session != nil && session.headless == headless {
-		return session, nil
-	}
+// Close shuts down the shared Chromium session if one is active.
+func Close() {
+	sessionMu.Lock()
+	defer sessionMu.Unlock()
+
+	closeSessionLocked()
+}
+
+func closeSessionLocked() {
 	if session != nil {
 		session.cancel()
 		session.allocCancel()
 		session = nil
 	}
+}
+
+func getSession(headless bool) (*chromeSession, error) {
+	if session != nil && session.headless == headless && session.ctx.Err() == nil {
+		return session, nil
+	}
+	closeSessionLocked()
 
 	allocOpts := append(chromedp.DefaultExecAllocatorOptions[:],
 		chromedp.Flag("headless", headless),
@@ -172,7 +195,7 @@ func navigateWithoutLoadWait(url string) chromedp.Action {
 	return chromedp.ActionFunc(func(ctx context.Context) error {
 		_, _, errorText, _, err := page.Navigate(url).Do(ctx)
 		if err != nil {
-			return err
+			return fmt.Errorf("failed to navigate to %s: %w", url, err)
 		}
 		if errorText != "" {
 			return fmt.Errorf("page load error %s", errorText)

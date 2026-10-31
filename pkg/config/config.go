@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/pflag"
 	"gopkg.in/yaml.v3"
@@ -19,31 +20,41 @@ var (
 	configEnvOverwrite = "AGENTS_CONFIG"
 )
 
+func expandHomePath(path string) string {
+	if strings.HasPrefix(path, "~/") {
+		if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
+			return filepath.Join(homeDir, path[2:])
+		}
+	}
+
+	return path
+}
+
 func init() {
 	homeDir, _ := os.UserHomeDir()
 	if homeDir != "" {
-		defaultConfigPath = homeDir + "/agents/config.yaml"
+		defaultConfigPath = filepath.Join(homeDir, "agents", "config.yaml")
 	}
 
 	if envPath := os.Getenv(configEnvOverwrite); envPath != "" {
-		defaultConfigPath = envPath
+		defaultConfigPath = expandHomePath(envPath)
 	}
 }
 
 type Agent struct {
-	Name          string `yaml:"name"`
+	Name          string `yaml:"name,omitempty"`
 	Description   string `yaml:"description,omitempty"`
-	SystemPrompts string `yaml:"system_prompt"`
-	Model         string `yaml:"model"`
+	SystemPrompts string `yaml:"system_prompt,omitempty"`
+	Model         string `yaml:"model,omitempty"`
 
 	// we will deal with this later
-	MaxTokens          *int       `yaml:"max_tokens"`
-	MaxContextTokens   *int       `yaml:"max_context_tokens"`
-	MaxContextTurns    *int       `yaml:"max_context_turns"`
-	Temperature        *float64   `yaml:"temperature"`
-	ResponseModalities []string   `yaml:"response_modalities"`
-	ThinkingEnabled    bool       `yaml:"thinking_enabled"`
-	Tools              []ToolCall `yaml:"tools"`
+	MaxTokens          *int       `yaml:"max_tokens,omitempty"`
+	MaxContextTokens   *int       `yaml:"max_context_tokens,omitempty"`
+	MaxContextTurns    *int       `yaml:"max_context_turns,omitempty"`
+	Temperature        *float64   `yaml:"temperature,omitempty"`
+	ResponseModalities []string   `yaml:"response_modalities,omitempty"`
+	ThinkingEnabled    bool       `yaml:"thinking_enabled,omitempty"`
+	Tools              []ToolCall `yaml:"tools,omitempty"`
 
 	// Router-only fields. Populated when Kind == AgentKindRouter.
 	Kind       string            `yaml:"kind,omitempty"`
@@ -77,7 +88,7 @@ type RouteConfig struct {
 
 type ToolCall struct {
 	Name   string            `yaml:"name"`
-	Config map[string]string `yaml:"config"`
+	Config map[string]string `yaml:"config,omitempty"`
 }
 
 // DefaultConfidenceThreshold is the fallback confidence threshold applied
@@ -97,15 +108,15 @@ func (a *Agent) IsRouter() bool {
 }
 
 type Config struct {
-	GeminiAPIKey     string            `yaml:"gemini_api_key"`
-	OpenRouterAPIKey string            `yaml:"openrouter_api_key"`
-	FirecrawlAPIKey  string            `yaml:"firecrawl_api_key"`
-	GitHubToken      string            `yaml:"github_token"`
-	Agents           map[string]Agent  `yaml:"agents"`
-	AuditConfig      audit.AuditConfig `yaml:"audit"`
-	DBPath           string            `yaml:"db_path"`
-	HideThinking     bool              `yaml:"hide_thinking"`
-	HideGrounding    bool              `yaml:"hide_grounding"`
+	GeminiAPIKey     string            `yaml:"gemini_api_key,omitempty"`
+	OpenRouterAPIKey string            `yaml:"openrouter_api_key,omitempty"`
+	FirecrawlAPIKey  string            `yaml:"firecrawl_api_key,omitempty"`
+	GitHubToken      string            `yaml:"github_token,omitempty"`
+	Agents           map[string]Agent  `yaml:"agents,omitempty"`
+	AuditConfig      audit.AuditConfig `yaml:"audit,omitempty"`
+	DBPath           string            `yaml:"db_path,omitempty"`
+	HideThinking     bool              `yaml:"hide_thinking,omitempty"`
+	HideGrounding    bool              `yaml:"hide_grounding,omitempty"`
 }
 
 func NewConfigFactory() *ConfigFactory {
@@ -113,12 +124,14 @@ func NewConfigFactory() *ConfigFactory {
 }
 
 type ConfigFactory struct {
-	configPath    string
-	outputFormat  string
-	hideThinking  bool
-	hideGrounding bool
-	db            *storage.Storage
-	Config        *Config
+	configPath        string
+	outputFormat      string
+	hideThinking      bool
+	hideGrounding     bool
+	fileHideThinking  bool
+	fileHideGrounding bool
+	db                *storage.Storage
+	Config            *Config
 }
 
 func (c *ConfigFactory) AddFlags(flags *pflag.FlagSet) {
@@ -134,12 +147,17 @@ func (c *ConfigFactory) LoadConfig() {
 		os.Exit(1)
 	}
 
+	c.configPath = expandHomePath(c.configPath)
+
 	var err error
 	c.Config, err = readOrCreateConfig(c.configPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, fmt.Errorf("failed to load config: %v", err))
 		os.Exit(1)
 	}
+
+	c.fileHideThinking = c.Config.HideThinking
+	c.fileHideGrounding = c.Config.HideGrounding
 
 	if c.hideThinking {
 		c.Config.HideThinking = true
@@ -148,18 +166,17 @@ func (c *ConfigFactory) LoadConfig() {
 	if c.hideGrounding {
 		c.Config.HideGrounding = true
 	}
+}
 
-	if c.Config.DBPath == "" {
-		return
+func (c *ConfigFactory) Close() error {
+	if c.db != nil {
+		err := c.db.Close()
+		c.db = nil
+
+		return err
 	}
 
-	db, err := storage.NewStorage(c.Config.DBPath)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, fmt.Errorf("failed to open DB: %v", err))
-		os.Exit(1)
-	}
-
-	c.db = db
+	return nil
 }
 
 func (c *ConfigFactory) AddAgent(agent Agent) {
@@ -214,7 +231,11 @@ func (c *ConfigFactory) GetGitHubToken() string {
 }
 
 func (c *ConfigFactory) SaveConfig() {
-	b, err := yaml.Marshal(c.Config)
+	cfgToSave := *c.Config
+	cfgToSave.HideThinking = c.fileHideThinking
+	cfgToSave.HideGrounding = c.fileHideGrounding
+
+	b, err := yaml.Marshal(&cfgToSave)
 	if err != nil {
 		utils.NewExitError().WithMessage("failed to marshal CLI config").WithReason(err).Done()
 	}
@@ -226,9 +247,20 @@ func (c *ConfigFactory) SaveConfig() {
 }
 
 func (c *ConfigFactory) GetDB() *storage.Storage {
-	if c.db == nil {
+	if c.db != nil {
+		return c.db
+	}
+
+	if c.Config == nil || c.Config.DBPath == "" {
 		utils.NewExitError().WithMessage("DB not initialized, Did you remember to set 'db_path' in your config?").Done()
 	}
+
+	db, err := storage.NewStorage(expandHomePath(c.Config.DBPath))
+	if err != nil {
+		utils.NewExitError().WithMessage("failed to open DB").WithReason(err).Done()
+	}
+
+	c.db = db
 
 	return c.db
 }
@@ -280,6 +312,10 @@ func readOrCreateConfig(configPath string) (*Config, error) {
 // configs are left untouched.
 func normalizeAndValidateAgents(c *Config) error {
 	for name, agent := range c.Agents {
+		if agent.Name == "" {
+			agent.Name = name
+		}
+
 		if agent.Kind == "" {
 			agent.Kind = AgentKindAgent
 		}

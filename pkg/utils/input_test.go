@@ -72,30 +72,68 @@ func TestReadMultilineInput(t *testing.T) {
 	}
 }
 
-func TestPromptToolExecutionInputParsing(t *testing.T) {
-	// Test that input parsing would work correctly
+func TestGatherUserContent_MultiLinePastedInput(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Failed to create pipe: %v", err)
+	}
+
+	oldStdin := os.Stdin
+	defer func() { os.Stdin = oldStdin }()
+	os.Stdin = r
+
+	go func() {
+		defer w.Close()
+		_, _ = io.WriteString(w, "First line\nSecond line\nThird line\n\n")
+	}()
+
+	got, err := GatherUserContent()
+	if err != nil {
+		t.Fatalf("GatherUserContent() error = %v", err)
+	}
+
+	want := "First line\nSecond line\nThird line\n"
+	if got != want {
+		t.Errorf("GatherUserContent() = %q, want %q", got, want)
+	}
+}
+
+func TestAskUserConfirmation(t *testing.T) {
 	testCases := []struct {
 		input    string
-		expected string
+		expected ToolExecutionChoice
 	}{
-		{"y", "y"},
-		{"Y", "y"},
-		{"yes", "yes"},
-		{"YES", "yes"},
-		{"s", "s"},
-		{"S", "s"},
-		{"skip", "skip"},
-		{"SKIP", "skip"},
-		{"a", "a"},
-		{"A", "a"},
-		{"abort", "abort"},
-		{"ABORT", "abort"},
+		{"y\n", ToolExecutionYes},
+		{"YES\n", ToolExecutionYes},
+		{"s\n", ToolExecutionSkip},
+		{"SKIP\n", ToolExecutionSkip},
+		{"a\n", ToolExecutionAbort},
+		{"ABORT\n", ToolExecutionAbort},
+		{"other\n", ToolExecutionUnknown},
 	}
 
 	for _, tc := range testCases {
-		result := strings.ToLower(strings.TrimSpace(tc.input))
-		if result != tc.expected {
-			t.Errorf("For input '%s', expected '%s' but got '%s'", tc.input, tc.expected, result)
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("Failed to create pipe: %v", err)
+		}
+
+		oldStdin := os.Stdin
+		os.Stdin = r
+
+		_, _ = io.WriteString(w, tc.input)
+		_ = w.Close()
+
+		got, err := AskUserConfirmation()
+		os.Stdin = oldStdin
+		_ = r.Close()
+
+		if err != nil {
+			t.Fatalf("AskUserConfirmation(%q) unexpected error: %v", tc.input, err)
+		}
+
+		if got != tc.expected {
+			t.Errorf("AskUserConfirmation(%q) = %v, want %v", strings.TrimSpace(tc.input), got, tc.expected)
 		}
 	}
 }

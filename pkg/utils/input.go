@@ -9,10 +9,25 @@ import (
 	"github.com/fatih/color"
 )
 
+var (
+	cachedStdin   *os.File
+	cachedScanner *bufio.Scanner
+)
+
+func getStdinScanner() *bufio.Scanner {
+	if cachedScanner == nil || cachedStdin != os.Stdin {
+		cachedStdin = os.Stdin
+		cachedScanner = bufio.NewScanner(os.Stdin)
+		cachedScanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	}
+
+	return cachedScanner
+}
+
 // ReadMultilineInput reads input from stdin until an empty line is entered.
 // It returns the combined input joined by newlines.
 func ReadMultilineInput() (string, error) {
-	scanner := bufio.NewScanner(os.Stdin)
+	scanner := getStdinScanner()
 	var lines []string
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -31,7 +46,7 @@ func ReadMultilineInput() (string, error) {
 
 // ReadUserInput reads a single line of input from the user with a prompt
 func ReadUserInput() (string, error) {
-	scanner := bufio.NewScanner(os.Stdin)
+	scanner := getStdinScanner()
 	scanner.Scan()
 	input := scanner.Text()
 
@@ -74,7 +89,7 @@ func AskUserConfirmation() (ToolExecutionChoice, error) {
 	color.New(color.FgYellow, color.Bold).Print("Execute this tool? ")
 	color.New(color.FgYellow, color.Bold).Print("[Y]es / [S]kip / [A]bort: ")
 
-	scanner := bufio.NewScanner(os.Stdin)
+	scanner := getStdinScanner()
 	scanner.Scan()
 	input := strings.ToLower(strings.TrimSpace(scanner.Text()))
 

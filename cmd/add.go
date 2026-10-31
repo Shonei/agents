@@ -50,7 +50,7 @@ func NewAdd(c *config.ConfigFactory) *cobra.Command {
 
 	for _, t := range tools.Tools() {
 		if tc, ok := t.(sdk.TemplateContributor); ok {
-			promptFunctions = append(promptFunctions, sdk.Capitalize(tc.TemplateKey())+"()")
+			promptFunctions = append(promptFunctions, sdk.Capitalize(tc.TemplateKey()))
 		}
 	}
 

@@ -23,12 +23,7 @@ func (t *GithubPRCommentsTool) Description() string {
 }
 
 func (t *GithubPRCommentsTool) Init(_ map[string]string, c *config.ConfigFactory) {
-	token := c.GetGitHubToken()
-	if token != "" {
-		t.client = github.NewClient(nil).WithAuthToken(token)
-	} else {
-		t.client = github.NewClient(nil)
-	}
+	t.client = newGitHubClient(c)
 }
 
 func (t *GithubPRCommentsTool) InputSchema() map[string]interface{} {
@@ -64,8 +59,8 @@ func (t *GithubPRCommentsTool) Call(input map[string]interface{}) (interface{}, 
 		return nil, err
 	}
 
-	if in.Owner == "" || in.Repo == "" || in.PRNumber == 0 {
-		return nil, sdk.NewAIError("owner, repo, and pr_number are required")
+	if in.Owner == "" || in.Repo == "" || in.PRNumber <= 0 {
+		return nil, sdk.NewAIError("owner, repo, and a positive pr_number are required")
 	}
 
 	if t.client == nil {
@@ -75,19 +70,23 @@ func (t *GithubPRCommentsTool) Call(input map[string]interface{}) (interface{}, 
 	ctx := context.Background()
 
 	// Fetch issue comments (general PR comments)
-	issueComments, _, err := t.client.Issues.ListComments(ctx, in.Owner, in.Repo, in.PRNumber, nil)
+	issueComments, _, err := t.client.Issues.ListComments(ctx, in.Owner, in.Repo, in.PRNumber, &github.IssueListCommentsOptions{
+		ListOptions: github.ListOptions{PerPage: 100},
+	})
 	if err != nil {
 		return nil, sdk.NewAIError(fmt.Sprintf("failed to fetch issue comments: %v", err)).WithReason(err)
 	}
 
 	// Fetch review comments (inline code comments)
-	reviewComments, _, err := t.client.PullRequests.ListComments(ctx, in.Owner, in.Repo, in.PRNumber, nil)
+	reviewComments, _, err := t.client.PullRequests.ListComments(ctx, in.Owner, in.Repo, in.PRNumber, &github.PullRequestListCommentsOptions{
+		ListOptions: github.ListOptions{PerPage: 100},
+	})
 	if err != nil {
 		return nil, sdk.NewAIError(fmt.Sprintf("failed to fetch review comments: %v", err)).WithReason(err)
 	}
 
 	// Fetch reviews (top-level review submission bodies: COMMENT/APPROVE/REQUEST_CHANGES)
-	reviews, _, err := t.client.PullRequests.ListReviews(ctx, in.Owner, in.Repo, in.PRNumber, nil)
+	reviews, _, err := t.client.PullRequests.ListReviews(ctx, in.Owner, in.Repo, in.PRNumber, &github.ListOptions{PerPage: 100})
 	if err != nil {
 		return nil, sdk.NewAIError(fmt.Sprintf("failed to fetch reviews: %v", err)).WithReason(err)
 	}

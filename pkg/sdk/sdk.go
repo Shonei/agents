@@ -407,14 +407,18 @@ func (a *AI) RunTurn(history []InputMessage) ([]InputMessage, error) {
 			}
 
 			if block.Type == ContentTypeImage {
+				if block.Blob == nil {
+					return nil, fmt.Errorf("image content block has nil blob")
+				}
+
 				cwd, err := os.Getwd()
 				if err != nil {
-					utils.NewExitError().WithMessage("failed to get current directory").WithReason(err).Done()
+					return nil, fmt.Errorf("failed to get current directory: %w", err)
 				}
 
 				imageBytes, err := base64.StdEncoding.DecodeString(block.Blob.Data)
 				if err != nil {
-					utils.NewExitError().WithMessage("failed to decode image").WithReason(err).Done()
+					return nil, fmt.Errorf("failed to decode image: %w", err)
 				}
 
 				randSuffix := utils.RandomString(5)
@@ -422,7 +426,11 @@ func (a *AI) RunTurn(history []InputMessage) ([]InputMessage, error) {
 				imageFormat := "png"
 				contentTypeParts := strings.Split(block.Blob.MimeType, "/")
 				if len(contentTypeParts) == 2 {
-					imageFormat = contentTypeParts[1]
+					sub := strings.Split(contentTypeParts[1], ";")[0]
+					sub = strings.Split(sub, "+")[0]
+					if sub != "" {
+						imageFormat = sub
+					}
 				}
 
 				// Write the image to a file
@@ -431,7 +439,7 @@ func (a *AI) RunTurn(history []InputMessage) ([]InputMessage, error) {
 
 				err = os.WriteFile(filePath, imageBytes, 0o600)
 				if err != nil {
-					utils.NewExitError().WithMessage("failed to write image to file").WithReason(err).Done()
+					return nil, fmt.Errorf("failed to write image to file: %w", err)
 				}
 
 				if !a.quiet {
@@ -517,11 +525,13 @@ func (a *AI) processTools(toolCall ResponseContentBlock) ([]ContentBlock, error)
 			continue
 		}
 
-		// print some generic information of the tool calls we make
-		color.New(color.FgCyan, color.Bold).Print("Tool Call: ")
-		color.Cyan("%s", tool.Name())
-		inputBytes, _ := json.Marshal(toolCall.Input)
-		color.Cyan("Tool Input:  %s\n", inputBytes[:min(len(inputBytes), 100)])
+		if !a.quiet {
+			// print some generic information of the tool calls we make
+			color.New(color.FgCyan, color.Bold).Print("Tool Call: ")
+			color.Cyan("%s", tool.Name())
+			inputBytes, _ := json.Marshal(toolCall.Input)
+			color.Cyan("Tool Input:  %s\n", inputBytes[:min(len(inputBytes), 100)])
+		}
 
 		result, err := tool.Call(toolCall.Input)
 		if err != nil {

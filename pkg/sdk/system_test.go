@@ -33,13 +33,71 @@ func Test_RenderPrompt_Cwd(t *testing.T) {
 		t.Fatalf("failed to get cwd: %v", err)
 	}
 
-	rendered, err := RenderPrompt("{{ .Cwd }}", nil)
+	// Both {{ Cwd }} (function call) and {{ .Cwd }} (method call on dot) should
+	// work regardless of whether TemplateContributor tools are present.
+	for _, tmpl := range []string{"{{ Cwd }}", "{{ .Cwd }}"} {
+		rendered, err := RenderPrompt(tmpl, nil)
+		if err != nil {
+			t.Fatalf("RenderPrompt(%q, nil) returned error: %v", tmpl, err)
+		}
+
+		if rendered != cwd {
+			t.Errorf("expected Cwd to be %q, got %q", cwd, rendered)
+		}
+
+		contrib := &mockContributor{key: "plan", data: "active"}
+		renderedWithTools, err := RenderPrompt(tmpl, []AITool{contrib})
+		if err != nil {
+			t.Fatalf("RenderPrompt(%q, tools) returned error: %v", tmpl, err)
+		}
+
+		if renderedWithTools != cwd {
+			t.Errorf("expected Cwd to be %q with tools, got %q", cwd, renderedWithTools)
+		}
+	}
+}
+
+func Test_DirList(t *testing.T) {
+	tempDir := t.TempDir()
+
+	originalWd, err := os.Getwd()
 	if err != nil {
-		t.Fatalf("RenderPrompt returned error: %v", err)
+		t.Fatalf("failed to get cwd: %v", err)
+	}
+	defer func() { _ = os.Chdir(originalWd) }()
+
+	if err := os.Chdir(tempDir); err != nil {
+		t.Fatalf("failed to chdir: %v", err)
 	}
 
-	if rendered != cwd {
-		t.Errorf("expected Cwd to be %q, got %q", cwd, rendered)
+	if err := os.WriteFile("root.txt", []byte("hi"), 0o600); err != nil {
+		t.Fatalf("failed to write root.txt: %v", err)
+	}
+	if err := os.MkdirAll("sub/nested", 0o750); err != nil {
+		t.Fatalf("failed to mkdir sub/nested: %v", err)
+	}
+	if err := os.WriteFile("sub/child.txt", []byte("child"), 0o600); err != nil {
+		t.Fatalf("failed to write sub/child.txt: %v", err)
+	}
+	if err := os.MkdirAll(".git/objects", 0o750); err != nil {
+		t.Fatalf("failed to mkdir .git: %v", err)
+	}
+
+	builder := SystemPromptBuilder{}
+	d1 := builder.DirList(1)
+	if !strings.Contains(d1, "- root.txt\n") || !strings.Contains(d1, "- sub/\n") {
+		t.Errorf("DirList(1) missing expected top-level entries: %s", d1)
+	}
+	if strings.Contains(d1, "child.txt") {
+		t.Errorf("DirList(1) should not include depth-2 entries: %s", d1)
+	}
+	if strings.Contains(d1, ".git") {
+		t.Errorf("DirList(1) should skip .git: %s", d1)
+	}
+
+	d2 := builder.DirList(2)
+	if !strings.Contains(d2, "- sub/child.txt\n") || !strings.Contains(d2, "- sub/nested/\n") {
+		t.Errorf("DirList(2) missing expected depth-2 entries: %s", d2)
 	}
 }
 

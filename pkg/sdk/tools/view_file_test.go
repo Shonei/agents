@@ -73,12 +73,7 @@ const expectOutput = `%s (1.0 KB, 48 lines, modified %s) — lines 5-10 of 48
 func TestViewFile_readsFile(t *testing.T) {
 	viewTool := &ViewFileTool{}
 
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("failed to get current directory: %v", err)
-	}
-
-	path := filepath.Join(cwd, "testfiles", "view_file.txt")
+	path := filepath.Join(t.TempDir(), "view_file.txt")
 
 	if err := os.WriteFile(path, []byte(viewFIleTestContent), 0o600); err != nil {
 		t.Fatalf("failed to write test file: %v", err)

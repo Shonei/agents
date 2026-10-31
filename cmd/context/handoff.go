@@ -31,7 +31,7 @@ func NewHandoffCommand(c *config.ConfigFactory) *cobra.Command {
 			"sub-agent would start from: the briefing produced and the history it is injected into.\n\n" +
 			"Handoff briefs a DIFFERENT agent, with a different system prompt and different tools, and\n" +
 			"evicts the whole history. Compare with `agents context compact`, which continues the SAME\n" +
-			"agent. Both currently share one summarizer prompt, which is the thing worth eyeballing.\n\n" +
+			"agent using a dedicated compaction prompt.\n\n" +
 			"This makes one real model call to generate the briefing.",
 		Run:  hc.Run,
 		Args: cobra.ExactArgs(1),

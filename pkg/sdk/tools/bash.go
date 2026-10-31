@@ -21,7 +21,7 @@ func (b *BashTool) Name() string {
 }
 
 func (b *BashTool) Description() string {
-	return "Given an input command, executes it and return the output and the exit code wrapped in XML tags. The user will be prompted to confirm the execution and he can choose to skip it."
+	return "Given an input command, executes it and returns the output and the exit code wrapped in XML tags. By default, the user is prompted to confirm the execution and can choose to skip it (unless configured with require_confirmation: \"false\")."
 }
 
 func (b *BashTool) Init(config map[string]string, _ *config.ConfigFactory) {
@@ -54,7 +54,10 @@ func (b *BashTool) Call(input map[string]interface{}) (interface{}, error) {
 	if b.requireConfirmation {
 		color.New(color.FgYellow, color.Bold).Println("\nYou are about to execute the following command:")
 		color.Cyan("  %s", command)
-		answer, _ := utils.AskUserConfirmation()
+		answer, err := utils.AskUserConfirmation()
+		if err != nil {
+			return "", fmt.Errorf("failed to read user confirmation: %w", err)
+		}
 		switch answer {
 		case utils.ToolExecutionYes:
 			// continue
@@ -71,7 +74,7 @@ func (b *BashTool) Call(input map[string]interface{}) (interface{}, error) {
 	}
 
 	// Execute the command
-	cmd := exec.Command("bash", "-c", command)
+	cmd := exec.Command("bash", "-c", command) // #nosec G204
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		// check if it's an exit code error and return a valid AI response
@@ -79,7 +82,7 @@ func (b *BashTool) Call(input map[string]interface{}) (interface{}, error) {
 			return fmt.Sprintf("<exitcode>%d</exitcode><output>%s</output>", exitErr.ExitCode(), string(output)), nil
 		}
 
-		return "", err
+		return "", fmt.Errorf("failed to execute command: %w", err)
 	}
 
 	return fmt.Sprintf("<exitcode>0</exitcode><output>%s</output>", string(output)), nil

@@ -50,7 +50,7 @@ func (b *WriteToFileTool) InputSchema() map[string]interface{} {
 			"force": map[string]interface{}{
 				"type":        "boolean",
 				"description": "If set to true it will overwrite the content of the file provided. By default it will not overwrite the file but return a conflict error.",
-				"example":     "false",
+				"example":     false,
 			},
 		},
 		"required": []interface{}{"path"},
@@ -88,8 +88,13 @@ func (b *WriteToFileTool) Call(input map[string]interface{}) (interface{}, error
 		toolInput.FilePath = filepath.Join(cwd, toolInput.FilePath)
 	}
 
-	if _, err := os.Stat(toolInput.FilePath); err == nil && !toolInput.Force {
-		return "", sdk.NewAIError("file already exists, set force to true to overwrite the file content")
+	if info, err := os.Stat(toolInput.FilePath); err == nil {
+		if info.IsDir() {
+			return "", sdk.NewAIError("path is a directory, cannot write file")
+		}
+		if !toolInput.Force {
+			return "", sdk.NewAIError("file already exists, set force to true to overwrite the file content")
+		}
 	}
 
 	action := "create"
@@ -101,7 +106,10 @@ func (b *WriteToFileTool) Call(input map[string]interface{}) (interface{}, error
 		color.New(color.FgYellow, color.Bold).Printf("\nYou are about to %s the following file:\n", action)
 		color.Cyan("  %s", toolInput.FilePath)
 
-		answer, _ := utils.AskUserConfirmation()
+		answer, err := utils.AskUserConfirmation()
+		if err != nil {
+			return "", fmt.Errorf("failed to read user confirmation: %w", err)
+		}
 		switch answer {
 		case utils.ToolExecutionYes:
 			// continue

@@ -152,7 +152,7 @@ Any other model must be written into the YAML directly. For OpenRouter, use the 
 **Provider differences worth knowing:**
 
 *   Image output (`response_modalities`) is Gemini-only.
-*   Embeddings are Gemini-only, so the `rag` and `memory` tools require a Gemini API key even when the agent itself runs on OpenRouter.
+*   Embeddings are Gemini-only, so the `memory` tool (and `agents rag` CLI commands) require a Gemini API key even when the agent itself runs on OpenRouter.
 *   Server-side tools differ per provider — see [Provider-executed tools](#provider-executed-server-side-tools).
 *   Prompt caching is applied automatically on OpenRouter.
 
@@ -236,7 +236,6 @@ what a given value would evict before trusting it.
 *   `list_dir`: List directory contents.
 *   `bash`: Execute shell commands. By default, prompts the user for confirmation before execution.
 *   `str_replace_editor`: Safely edits existing files using precise string replacement or insertion.
-*   `rag`: Search information in your local code base. Requires `db_path` and a Gemini API key.
 *   `memory`: Long-term memory storage (store/retrieve). Requires `db_path` and a Gemini API key.
 *   `todo`: A task list shared across all agents in a run.
 *   `plan`: A planning tool to create and manage a global plan shared across agents.
@@ -342,12 +341,17 @@ agents:
     model: gemini-3.5-flash
     description: "Reads files and answers questions about the codebase."
     system_prompt: "You investigate and report. You never edit files."
-    tools: [view_file, list_dir, rag]
+    tools:
+      - name: view_file
+      - name: list_dir
 
   lead:
     model: gemini-3.1-pro-preview
     system_prompt: "You implement changes, delegating investigation to researcher."
-    tools: [str_replace_editor, bash, researcher]
+    tools:
+      - name: str_replace_editor
+      - name: bash
+      - name: researcher
 ```
 
 See [Composite agents](docs/composite_agents_plan.md) for the design details.
@@ -378,12 +382,20 @@ agents:
   planner:
     model: gemini-3.1-pro-preview
     system_prompt: "You are the PLAN agent. Help the user scope and design changes."
-    tools: [view_file, list_dir, todo]
+    tools:
+      - name: view_file
+      - name: list_dir
+      - name: todo
 
   builder:
     model: gemini-3.1-pro-preview
     system_prompt: "You are the BUILD agent. Implement the plan the user has approved."
-    tools: [view_file, list_dir, str_replace_editor, write_to_file, bash]
+    tools:
+      - name: view_file
+      - name: list_dir
+      - name: str_replace_editor
+      - name: write_to_file
+      - name: bash
 
   dev:
     kind: router
@@ -469,10 +481,10 @@ agents tools details view_file            # description + input schema
 agents tools execute view_file path:./README.md
 ```
 
-Parameters are `key:value` pairs. Use dot notation for nested values:
+Parameters are `key:value` pairs:
 
 ```bash
-agents tools execute view_file path:./main.go view_range.0:1 view_range.1:10
+agents tools execute view_file path:./main.go offset:1 limit:10
 ```
 
 #### Image Generation
@@ -512,9 +524,9 @@ The CLI supports RAG to let agents answer questions based on your local files. T
 #### Available Commands
 
 - `agents rag index` - Index a directory into the RAG store
+- `agents rag index summary` - Test the summary strategy on a single file
 - `agents rag list-stores` - List all available RAG stores
 - `agents rag search` - Search a RAG store for relevant documents
-- `agents rag summary` - Test the summary strategy on a single file
 - `agents rag delete-store` - Delete a RAG store
 
 For detailed documentation on RAG commands, see [RAG Commands Reference](docs/rag_commands.md).

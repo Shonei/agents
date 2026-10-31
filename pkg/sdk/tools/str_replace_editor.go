@@ -22,10 +22,10 @@ type StrReplaceEditorTool struct{}
 func (t *StrReplaceEditorTool) Name() string { return "str_replace_editor" }
 
 func (t *StrReplaceEditorTool) Description() string {
-	return "Safely edits existing files using precise string replacement or insertion by line number. Never creates files and enforces <=150-line edits. Use view to inspect files before editing."
+	return "Safely edits existing files using precise string replacement or insertion by line number. Never creates files and enforces <=150-line edits. Use view_file to inspect files before editing."
 }
 
-func (t *StrReplaceEditorTool) Init(config map[string]string, _ *config.ConfigFactory) {
+func (t *StrReplaceEditorTool) Init(_ map[string]string, _ *config.ConfigFactory) {
 }
 
 func (t *StrReplaceEditorTool) InputSchema() map[string]interface{} {
@@ -34,6 +34,7 @@ func (t *StrReplaceEditorTool) InputSchema() map[string]interface{} {
 		"properties": map[string]interface{}{
 			"command": map[string]interface{}{
 				"type":        "string",
+				"enum":        []interface{}{strReplaceCommand, insertCommand},
 				"description": "Operation to perform: \"str_replace\" or \"insert\". If you are editing empty files or adding to the beginning of the file, use insert. \"insert\" can be used to add to the beginning of the file. \"str_replace\" should be used to replace string.",
 			},
 			"path": map[string]interface{}{
@@ -130,17 +131,19 @@ func (t *StrReplaceEditorTool) Call(input map[string]interface{}) (interface{}, 
 		pos[i+1] = pos[i] + len(line)
 	}
 
-	switch in.Command {
-	case strReplaceCommand:
-		return t.handleStrReplace(path, content, in)
-	case insertCommand:
-		return t.handleInsert(path, content, pos, totalLines, in)
-	default:
-		return "", fmt.Errorf("unsupported command: %q", in.Command)
+	perm := info.Mode().Perm()
+	if perm == 0 {
+		perm = 0o600
 	}
+
+	if in.Command == strReplaceCommand {
+		return t.handleStrReplace(path, content, perm, in)
+	}
+
+	return t.handleInsert(path, content, pos, totalLines, perm, in)
 }
 
-func (t *StrReplaceEditorTool) handleStrReplace(path, content string, in StrReplaceEditorToolInput) (interface{}, error) {
+func (t *StrReplaceEditorTool) handleStrReplace(path, content string, perm os.FileMode, in StrReplaceEditorToolInput) (interface{}, error) {
 	if in.OldStr1 == "" {
 		return "", sdk.NewAIError("old_str is required")
 	}
@@ -159,20 +162,20 @@ func (t *StrReplaceEditorTool) handleStrReplace(path, content string, in StrRepl
 	// tool. Call() already required it to resolve to an existing regular file,
 	// so this overwrites a file the agent could equally have read; it cannot
 	// create one at an arbitrary location.
-	if err := os.WriteFile(path, []byte(newContent), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(newContent), perm); err != nil {
 		return "", fmt.Errorf("failed to write updated file: %w", err)
 	}
 
 	return fmt.Sprintf("Applied str_replace edit to %s.", path), nil
 }
 
-func (t *StrReplaceEditorTool) handleInsert(path, content string, pos []int, totalLines int, in StrReplaceEditorToolInput) (interface{}, error) {
-	if in.InsertLine1 == 0 {
+func (t *StrReplaceEditorTool) handleInsert(path, content string, pos []int, totalLines int, perm os.FileMode, in StrReplaceEditorToolInput) (interface{}, error) {
+	if in.InsertLine1 <= 0 {
 		return "", sdk.NewAIError("insert_line and new_str are required")
 	}
 
 	if in.InsertLine1 > totalLines {
-		return fmt.Sprintf("insert_line=%d is out of range (0-%d)", in.InsertLine1, totalLines), nil
+		return fmt.Sprintf("insert_line=%d is out of range (1-%d)", in.InsertLine1, totalLines), nil
 	}
 
 	insertIdx := pos[in.InsertLine1-1]
@@ -182,7 +185,8 @@ func (t *StrReplaceEditorTool) handleInsert(path, content string, pos []int, tot
 	b.WriteString(in.NewStr1)
 	b.WriteString(content[insertIdx:])
 
-	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+	// #nosec G703 - path was validated as an existing regular file in Call().
+	if err := os.WriteFile(path, []byte(b.String()), perm); err != nil {
 		return "", fmt.Errorf("failed to write updated file: %w", err)
 	}
 

@@ -8,6 +8,7 @@ import (
 	"github.com/fatih/color"
 
 	"github.com/Shonei/agents/pkg/sdk"
+	"github.com/Shonei/agents/pkg/utils"
 )
 
 var (
@@ -147,13 +148,5 @@ func renderWarnings(warnings []string) {
 }
 
 func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-
-	if n <= 1 {
-		return s[:n]
-	}
-
-	return s[:n-1] + "…"
+	return utils.TruncateUTF8(s, n)
 }

@@ -1,8 +1,8 @@
-import {readdir, readFile} from "fs/promises";
-import {join} from "path";
+import {readdir, readFile, stat} from "fs/promises";
+import {join, resolve, sep} from "path";
 import {homedir} from "os";
 import {load} from "js-yaml";
-import {Database} from "duckdb";
+import {Database, OPEN_READONLY} from "duckdb";
 
 const PORT = 3000;
 const DEFAULT_CONFIG_PATH = join(homedir(), "agents", "config.yaml");
@@ -54,7 +54,11 @@ if (config.audit?.type === "database" && config.db_path) {
   }
 
   console.log(`Connecting to database at ${dbPath}`);
-  db = new Database(dbPath);
+  try {
+    db = new Database(dbPath, OPEN_READONLY);
+  } catch {
+    db = new Database(dbPath);
+  }
 }
 
 // Helper to promisify duckdb all
@@ -62,7 +66,6 @@ const dbAll = (query: string, params: any[] = []): Promise<any[]> => {
   return new Promise((resolve, reject) => {
     if (!db) return reject(new Error("Database not initialized"));
     db.all(query, ...params, (err, rows) => {
-        console.log("Query result", query, params, err);
       if (err) reject(err);
       else resolve(rows);
     });
@@ -141,8 +144,9 @@ const server = Bun.serve({
                 // The first line is the User record; remaining lines are events.
                 let eventCount = 0;
                 let groundingCount = 0;
+                const fullPath = join(AUDIT_DIR, f);
                 try {
-                  const content = await readFile(join(AUDIT_DIR, f), "utf-8");
+                  const content = await readFile(fullPath, "utf-8");
                   const lines = content
                     .split("\n")
                     .filter((line) => line.trim().length > 0);
@@ -152,12 +156,21 @@ const server = Bun.serve({
                 } catch {
                   // ignore unreadable files
                 }
+                let ts = parseInt(timestamp, 10);
+                if (Number.isNaN(ts)) {
+                  try {
+                    const st = await stat(fullPath);
+                    ts = Math.floor(st.mtimeMs / 1000);
+                  } catch {
+                    ts = 0;
+                  }
+                }
                 return {
                   filename: f,
-                  hash: hash.substring(0, 8),
-                  fullHash: hash,
-                  timestamp: parseInt(timestamp),
-                  date: new Date(parseInt(timestamp) * 1000).toISOString(),
+                  hash: (hash || f).substring(0, 8),
+                  fullHash: hash || f,
+                  timestamp: ts,
+                  date: new Date(ts * 1000).toISOString(),
                   eventCount,
                   groundingCount,
                 };
@@ -179,7 +192,7 @@ const server = Bun.serve({
 
     // API endpoint to get a specific audit file
     if (url.pathname.startsWith("/api/audit/")) {
-      const idOrFilename = url.pathname.replace("/api/audit/", "");
+      const idOrFilename = decodeURIComponent(url.pathname.replace("/api/audit/", ""));
       try {
         if (config.audit?.type === "database") {
           if (!db) throw new Error("Database not connected");
@@ -194,7 +207,7 @@ const server = Bun.serve({
 
           // Fetch events
           const events = await dbAll(
-            "SELECT * FROM audit_events WHERE session_id = ? ORDER BY created_at ASC",
+            "SELECT * FROM audit_events WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
             [idOrFilename]
           );
 
@@ -249,7 +262,14 @@ const server = Bun.serve({
           });
         } else {
           // File mode
-          const filePath = join(AUDIT_DIR, idOrFilename);
+          const baseDir = resolve(AUDIT_DIR);
+          const filePath = resolve(baseDir, idOrFilename);
+          if (!filePath.startsWith(baseDir + sep) || !filePath.endsWith(".json")) {
+            return new Response(JSON.stringify({ error: "Invalid audit file path" }), {
+              status: 400,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
           const content = await readFile(filePath, "utf-8");
 
           // Parse JSONL (JSON Lines) format

@@ -18,10 +18,10 @@ func (t *PlanTool) Name() string {
 }
 
 func (t *PlanTool) Description() string {
-	return "A global plan management tool for agent coordination. Use 'create' to initialize a plan with a title and overall description. Use 'add_step' to append actionable tasks (default status 'pending'). Use 'update_step' to change step status ('pending', 'in_progress', 'completed', 'blocked') or refine task descriptions as work progresses. Use 'remove_step' to delete a step, and 'list' to view the formatted plan structure. The global plan state is injected into all collaborating agents' prompts via {{ .Plan }} to ensure seamless context tracking and progress alignment."
+	return "A global plan management tool for agent coordination. Use 'create' to initialize a plan with a title and overall description. Use 'add_step' to append actionable tasks (default status 'pending'). Use 'update_step' to change step status ('pending', 'in_progress', 'completed', 'blocked') or refine task descriptions as work progresses. Use 'remove_step' to delete a step, and 'list' to view the formatted plan structure. The global plan state is injected into all collaborating agents' prompts via {{ Plan }} to ensure seamless context tracking and progress alignment."
 }
 
-func (t *PlanTool) Init(config map[string]string, configFactory *config.ConfigFactory) {
+func (t *PlanTool) Init(_ map[string]string, _ *config.ConfigFactory) {
 	if t.state == nil {
 		t.state = sdk.NewPlanState()
 	}
@@ -78,9 +78,23 @@ func (t *PlanTool) InputSchema() map[string]interface{} {
 	}
 }
 
+func isValidTaskStatus(status string) bool {
+	switch status {
+	case "", "pending", "in_progress", "completed", "blocked":
+		return true
+	default:
+		return false
+	}
+}
+
 func (t *PlanTool) Call(input map[string]interface{}) (interface{}, error) {
+	if t.state == nil {
+		t.state = sdk.NewPlanState()
+	}
+
+	mutated := false
 	defer func() {
-		if t.audit != nil && t.state != nil {
+		if mutated && t.audit != nil && t.state != nil {
 			if snapshot := t.state.Snapshot(); snapshot != nil {
 				t.audit.LogEvent(audit.Event{
 					Type: audit.PlanEvent,
@@ -104,6 +118,7 @@ func (t *PlanTool) Call(input map[string]interface{}) (interface{}, error) {
 		description, _ := input["description"].(string)
 
 		t.state.Create(title, description)
+		mutated = true
 
 		return fmt.Sprintf("Created plan: %s", title), nil
 
@@ -113,8 +128,12 @@ func (t *PlanTool) Call(input map[string]interface{}) (interface{}, error) {
 			return nil, fmt.Errorf("description is required for 'add_step' action")
 		}
 		status, _ := input["status"].(string)
+		if !isValidTaskStatus(status) {
+			return nil, fmt.Errorf("invalid status %q: must be one of pending, in_progress, completed, blocked", status)
+		}
 
 		id := t.state.AddStep(description, status)
+		mutated = true
 
 		return fmt.Sprintf("Added step %s: %s", id, description), nil
 
@@ -125,11 +144,15 @@ func (t *PlanTool) Call(input map[string]interface{}) (interface{}, error) {
 		}
 		description, _ := input["description"].(string)
 		status, _ := input["status"].(string)
+		if !isValidTaskStatus(status) {
+			return nil, fmt.Errorf("invalid status %q: must be one of pending, in_progress, completed, blocked", status)
+		}
 
 		err := t.state.UpdateStep(id, description, status)
 		if err != nil {
 			return nil, err
 		}
+		mutated = true
 
 		return fmt.Sprintf("Updated step %s", id), nil
 
@@ -143,6 +166,7 @@ func (t *PlanTool) Call(input map[string]interface{}) (interface{}, error) {
 		if err != nil {
 			return nil, err
 		}
+		mutated = true
 
 		return fmt.Sprintf("Removed step %s", id), nil
 

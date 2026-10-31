@@ -75,7 +75,7 @@ func Print(resource any, format string) {
 	if val.Kind() == reflect.Struct {
 		switch format {
 		case "table":
-			printTableSlice(t, reflect.ValueOf([]any{resource}))
+			printTableSlice(val.Type(), reflect.ValueOf([]any{val.Interface()}))
 		case "yaml":
 			data, err := yaml.Marshal(val.Interface())
 			if err != nil {
@@ -170,7 +170,7 @@ func printTableSlice(et reflect.Type, v reflect.Value) {
 		row := valueDeref(v.Index(i))
 		for _, h := range headers {
 			val := fieldAsString(row, h)
-			val = strings.ReplaceAll(val[0:min(len(val), 50)], "\n", "\\n")
+			val = strings.ReplaceAll(TruncateUTF8(val, 50), "\n", "\\n")
 			fmt.Fprintf(w, "%s\t", val)
 		}
 

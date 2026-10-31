@@ -41,7 +41,12 @@ func Execute() {
 	rootCmd.AddCommand(tools)
 	rootCmd.AddCommand(contextCmd)
 
+	rootCmd.PersistentPostRun = func(cmd *cobra.Command, args []string) {
+		_ = configFactory.Close()
+	}
+
 	if err := rootCmd.Execute(); err != nil {
+		_ = configFactory.Close()
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

@@ -123,10 +123,12 @@ func (a *AI) maybeCompact(messages *[]InputMessage) (bool, error) {
 	toEvict := body[:cut]
 	tail := body[cut:]
 
-	color.New(color.FgYellow, color.Bold).Printf(
-		"Compacting conversation: %d tokens > %d budget, summarizing %d/%d messages\n",
-		a.lastInputTokens, budget, len(toEvict), len(*messages),
-	)
+	if !a.quiet {
+		color.New(color.FgYellow, color.Bold).Printf(
+			"Compacting conversation: %d tokens > %d budget, summarizing %d/%d messages\n",
+			a.lastInputTokens, budget, len(toEvict), len(*messages),
+		)
+	}
 
 	summary, err := a.SummarizeForCompaction(a.rollingSummary, toEvict)
 	if err != nil {

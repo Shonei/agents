@@ -106,7 +106,13 @@ function App() {
   // Load audit files list
   useEffect(() => {
     fetch("/api/audits")
-      .then((res) => res.json())
+      .then(async (res) => {
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data?.error || `HTTP ${res.status}`);
+        }
+        return Array.isArray(data) ? data : [];
+      })
       .then((data) => setAudits(data))
       .catch((err) => setError(err.message));
   }, []);
@@ -118,10 +124,14 @@ function App() {
     setSelectedAudit(filename);
 
     try {
-      const res = await fetch(`/api/audit/${filename}`);
+      const res = await fetch(`/api/audit/${encodeURIComponent(filename)}`);
       const data = await res.json();
-      setAuditContent(data);
+      if (!res.ok) {
+        throw new Error(data?.error || `HTTP ${res.status}`);
+      }
+      setAuditContent(Array.isArray(data) ? data : []);
     } catch (err: any) {
+      setAuditContent([]);
       setError(err.message);
     } finally {
       setLoading(false);
@@ -393,10 +403,14 @@ function MessageBlock({ message, index }: { message: AuditMessage; index: number
 
 function FunctionCallBlock({ functionCall }: { functionCall: { name: string; input: any } }) {
   const [collapsed, setCollapsed] = useState(false);
-  const inputStr = JSON.stringify(functionCall.input, null, 2);
-  const paramCount = Object.keys(functionCall.input).length;
+  const inputObj =
+    functionCall.input !== null && typeof functionCall.input === "object"
+      ? functionCall.input
+      : {};
+  const inputStr = JSON.stringify(inputObj, null, 2);
+  const paramNames = Object.keys(inputObj);
+  const paramCount = paramNames.length;
   const inputSize = new Blob([inputStr]).size;
-  const paramNames = Object.keys(functionCall.input);
   const paramPreview = paramNames.length > 0 
     ? paramNames.slice(0, 3).join(', ') + (paramNames.length > 3 ? '...' : '')
     : 'no parameters';
@@ -1110,9 +1124,14 @@ function detectLanguage(filePath?: string): string | undefined {
   return ext ? langMap[ext] : undefined;
 }
 
-// Simple JSON syntax highlighting
+// Simple JSON syntax highlighting (HTML-escaped to prevent XSS)
 function highlightJSON(json: string): string {
-  return json
+  const escaped = json
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+
+  return escaped
     .replace(/("([^"\\]|\\.)*")\s*:/g, '<span style="color: #9cdcfe">$1</span>:') // Keys
     .replace(/:\s*("([^"\\]|\\.)*")/g, ': <span style="color: #ce9178">$1</span>') // String values
     .replace(/:\s*(-?\d+\.?\d*)/g, ': <span style="color: #b5cea8">$1</span>') // Numbers

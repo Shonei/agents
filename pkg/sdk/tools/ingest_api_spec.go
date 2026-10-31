@@ -167,7 +167,7 @@ func (t *IngestAPISpecTool) Call(input map[string]interface{}) (interface{}, err
 
 	result, err := parseAPISpec(raw, source, in.PathPrefix, in.Tag, maxOps)
 	if err != nil {
-		return "", sdk.NewAIError(err.Error())
+		return "", sdk.NewAIError(err.Error()).WithReason(err)
 	}
 
 	return result, nil
@@ -355,6 +355,14 @@ func parseOpenAPI(doc map[string]interface{}, source, pathPrefix, tagFilter stri
 	}
 
 	result.OperationCount = len(matched)
+	for _, op := range matched {
+		g := op.SuggestedGroup
+		if g == "" {
+			g = "misc"
+		}
+		result.SuggestedGroups[g] = append(result.SuggestedGroups[g], op.ID)
+	}
+
 	if len(matched) > maxOps {
 		result.TruncatedOperations = len(matched) - maxOps
 		matched = matched[:maxOps]
@@ -364,14 +372,6 @@ func parseOpenAPI(doc map[string]interface{}, source, pathPrefix, tagFilter stri
 		))
 	}
 	result.Operations = matched
-
-	for _, op := range matched {
-		g := op.SuggestedGroup
-		if g == "" {
-			g = "misc"
-		}
-		result.SuggestedGroups[g] = append(result.SuggestedGroups[g], op.ID)
-	}
 
 	return result, nil
 }
@@ -439,10 +439,11 @@ func openAPISecuritySchemes(doc map[string]interface{}, format string) []SpecSec
 
 func mergeParams(pathParams, opParams interface{}) []SpecParam {
 	var raw []interface{}
-	if a, ok := pathParams.([]interface{}); ok {
+	// Operation-level parameters override path-level parameters with the same (in, name).
+	if a, ok := opParams.([]interface{}); ok {
 		raw = append(raw, a...)
 	}
-	if a, ok := opParams.([]interface{}); ok {
+	if a, ok := pathParams.([]interface{}); ok {
 		raw = append(raw, a...)
 	}
 
@@ -522,8 +523,10 @@ func summarizeResponses(resp interface{}) map[string]string {
 }
 
 func summarizeSecurity(opSec, rootSec interface{}) []string {
-	list, ok := opSec.([]interface{})
-	if !ok || len(list) == 0 {
+	var list []interface{}
+	if opSec != nil {
+		list, _ = opSec.([]interface{})
+	} else {
 		list, _ = rootSec.([]interface{})
 	}
 	var names []string
@@ -602,12 +605,17 @@ func parsePostman(doc map[string]interface{}, source, pathPrefix string, maxOps 
 				id = strings.ToLower(method) + "_" + slugPath(path)
 			}
 
+			desc := strField(im, "description")
+			if desc == "" {
+				desc = strField(req, "description")
+			}
+
 			matched = append(matched, SpecOperation{
 				ID:             id,
 				Method:         method,
 				Path:           path,
 				Summary:        name,
-				Description:    truncateStr(strField(im, "description"), 800),
+				Description:    truncateStr(desc, 800),
 				SuggestedGroup: group,
 				SuggestedFile:  suggestedEndpointFile(id, method, path),
 				Parameters:     postmanParams(req),
@@ -620,6 +628,14 @@ func parsePostman(doc map[string]interface{}, source, pathPrefix string, maxOps 
 	walk(items, "")
 
 	result.OperationCount = len(matched)
+	for _, op := range matched {
+		g := op.SuggestedGroup
+		if g == "" {
+			g = "misc"
+		}
+		result.SuggestedGroups[g] = append(result.SuggestedGroups[g], op.ID)
+	}
+
 	if len(matched) > maxOps {
 		result.TruncatedOperations = len(matched) - maxOps
 		matched = matched[:maxOps]
@@ -629,14 +645,6 @@ func parsePostman(doc map[string]interface{}, source, pathPrefix string, maxOps 
 		))
 	}
 	result.Operations = matched
-
-	for _, op := range matched {
-		g := op.SuggestedGroup
-		if g == "" {
-			g = "misc"
-		}
-		result.SuggestedGroups[g] = append(result.SuggestedGroups[g], op.ID)
-	}
 
 	return result, nil
 }
@@ -777,6 +785,12 @@ func strField(m map[string]interface{}, key string) string {
 	switch v := m[key].(type) {
 	case string:
 		return v
+	case map[string]interface{}:
+		if content, ok := v["content"].(string); ok {
+			return content
+		}
+
+		return ""
 	case fmt.Stringer:
 		return v.String()
 	default:
@@ -838,5 +852,5 @@ func truncateStr(s string, max int) string {
 		return s
 	}
 
-	return s[:max] + "…"
+	return utils.TruncateUTF8(s, max) + "…"
 }

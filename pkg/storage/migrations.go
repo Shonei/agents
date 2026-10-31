@@ -71,7 +71,7 @@ var registeredMigrations = []migrations{
 	{
 		name: "add_parent_session_id_to_audit_sessions",
 		run: func(db *goqu.Database) error {
-			_, err := db.Exec(`ALTER TABLE audit_sessions ADD COLUMN parent_session_id TEXT;`)
+			_, err := db.Exec(`ALTER TABLE audit_sessions ADD COLUMN IF NOT EXISTS parent_session_id TEXT;`)
 
 			return err
 		},
@@ -90,14 +90,16 @@ var registeredMigrations = []migrations{
 }
 
 func initDatabase(db *goqu.Database) error {
-	// Load the VSS extension for vector similarity search.
-	if _, err := db.Exec("INSTALL vss; LOAD vss;"); err != nil {
-		return fmt.Errorf("failed to load vss extension: %w", err)
+	// Load the VSS extension for vector similarity search (install first if not cached).
+	if _, loadErr := db.Exec("LOAD vss;"); loadErr != nil {
+		if _, err := db.Exec("INSTALL vss; LOAD vss;"); err != nil {
+			return fmt.Errorf("failed to load vss extension: %w", err)
+		}
 	}
 
 	// Enable persisting the vector index on disk
 	if _, err := db.Exec("SET hnsw_enable_experimental_persistence = True"); err != nil {
-		return fmt.Errorf("failed to load vss extension: %w", err)
+		return fmt.Errorf("failed to enable hnsw experimental persistence: %w", err)
 	}
 
 	const createMigrationsTable = `CREATE TABLE IF NOT EXISTS migrations (
@@ -106,7 +108,7 @@ func initDatabase(db *goqu.Database) error {
 	);`
 
 	if _, err := db.Exec(createMigrationsTable); err != nil {
-		return err
+		return fmt.Errorf("failed to create migrations table: %w", err)
 	}
 
 	return nil

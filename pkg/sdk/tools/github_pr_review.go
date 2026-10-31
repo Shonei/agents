@@ -23,12 +23,7 @@ func (t *GithubPRReviewTool) Description() string {
 }
 
 func (t *GithubPRReviewTool) Init(_ map[string]string, c *config.ConfigFactory) {
-	token := c.GetGitHubToken()
-	if token != "" {
-		t.client = github.NewClient(nil).WithAuthToken(token)
-	} else {
-		t.client = github.NewClient(nil)
-	}
+	t.client = newGitHubClient(c)
 }
 
 func (t *GithubPRReviewTool) InputSchema() map[string]interface{} {
@@ -104,8 +99,8 @@ func (t *GithubPRReviewTool) Call(input map[string]interface{}) (interface{}, er
 		return nil, err
 	}
 
-	if in.Owner == "" || in.Repo == "" || in.PRNumber == 0 || in.Event == "" || in.Body == "" {
-		return nil, sdk.NewAIError("owner, repo, pr_number, event, and body are required")
+	if in.Owner == "" || in.Repo == "" || in.PRNumber <= 0 || in.Event == "" || in.Body == "" {
+		return nil, sdk.NewAIError("owner, repo, a positive pr_number, event, and body are required")
 	}
 
 	if t.client == nil {
@@ -119,7 +114,10 @@ func (t *GithubPRReviewTool) Call(input map[string]interface{}) (interface{}, er
 
 	if len(in.Comments) > 0 {
 		var comments []*github.DraftReviewComment
-		for _, c := range in.Comments {
+		for i, c := range in.Comments {
+			if c.Path == "" || c.Body == "" || c.Line <= 0 {
+				return nil, sdk.NewAIError(fmt.Sprintf("comment[%d] must have non-empty path, body, and line > 0", i))
+			}
 			comments = append(comments, &github.DraftReviewComment{
 				Path: github.String(c.Path),
 				Line: github.Int(c.Line),

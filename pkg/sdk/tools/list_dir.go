@@ -18,7 +18,7 @@ func (t *ListDirTool) Description() string {
 	return "Explores a directory and returns metadata for files and subdirectories, including relative paths, file types, sizes, and child counts. Can optionally recurse into subdirectories. This Tool will skip vendor directories and other common directories that include irrelevant files."
 }
 
-func (t *ListDirTool) Init(config map[string]string, _ *config.ConfigFactory) {
+func (t *ListDirTool) Init(_ map[string]string, _ *config.ConfigFactory) {
 }
 
 func (t *ListDirTool) InputSchema() map[string]interface{} {
@@ -45,7 +45,7 @@ func (t *ListDirTool) InputSchema() map[string]interface{} {
 
 type ListDirToolInput struct {
 	Path      string `json:"path"`
-	Recursive bool   `json:"recursive"`
+	Recursive *bool  `json:"recursive"`
 	MaxDepth  int    `json:"max_depth"`
 }
 
@@ -96,7 +96,11 @@ func (t *ListDirTool) Call(input map[string]interface{}) (interface{}, error) {
 		return "", sdk.NewAIError(fmt.Sprintf("path is not a directory: %s", rootAbs))
 	}
 
-	recursive := toolInput.Recursive
+	recursive := true
+	if toolInput.Recursive != nil {
+		recursive = *toolInput.Recursive
+	}
+
 	maxDepth := toolInput.MaxDepth
 	if maxDepth < 0 {
 		maxDepth = 0
@@ -127,14 +131,14 @@ func listDirectoryEntries(root, dir string, recursive bool, maxDepth, depth int)
 
 	for _, entry := range dirEntries {
 		// Skip common directories that contain irrelevant files
-		if entry.IsDir() && utils.SkipDirs[entry.Name()] {
+		if entry.IsDir() && utils.ShouldSkipDir(entry.Name()) {
 			continue
 		}
 
 		fullPath := filepath.Join(dir, entry.Name())
 		info, err := entry.Info()
 		if err != nil {
-			return nil, fmt.Errorf("failed to get info for %s: %w", fullPath, err)
+			continue
 		}
 
 		rel, err := filepath.Rel(root, fullPath)
@@ -147,18 +151,21 @@ func listDirectoryEntries(root, dir string, recursive bool, maxDepth, depth int)
 		if info.IsDir() {
 			e.Type = "directory"
 
-			childrenEntries, err := os.ReadDir(fullPath)
-			if err != nil {
-				return nil, fmt.Errorf("failed to read directory %s: %w", fullPath, err)
-			}
-			e.ChildCount = len(childrenEntries)
-
 			if recursive && (maxDepth == 0 || depth < maxDepth) {
 				children, err := listDirectoryEntries(root, fullPath, recursive, maxDepth, depth+1)
-				if err != nil {
-					return nil, err
+				if err == nil {
+					e.Children = children
+					e.ChildCount = len(children)
 				}
-				e.Children = children
+			} else if childrenEntries, err := os.ReadDir(fullPath); err == nil {
+				count := 0
+				for _, child := range childrenEntries {
+					if child.IsDir() && utils.ShouldSkipDir(child.Name()) {
+						continue
+					}
+					count++
+				}
+				e.ChildCount = count
 			}
 		} else {
 			e.Type = "file"

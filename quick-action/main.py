@@ -18,18 +18,31 @@ The UI doesn't have a way to sohw long answers so be concise.
 
 
 # --- Configuration ---
-# Read Gemini API Key from ~/.agents/config.yaml
+# Read Gemini API Key from GEMINI_API_KEY or ~/agents/config.yaml
 def load_gemini_api_key():
-    config_path = os.path.expanduser("~/.agents/config.yaml")
-    try:
-        with open(config_path, 'r') as f:
-            config = yaml.safe_load(f)
-            return config.get('gemini_api_key')
-    except FileNotFoundError:
-        return None
-    except Exception as e:
-        print(f"Error reading config file: {e}")
-        return None
+    env_key = os.environ.get("GEMINI_API_KEY")
+    if env_key:
+        return env_key
+
+    candidates = [
+        os.environ.get("AGENTS_CONFIG"),
+        os.path.expanduser("~/agents/config.yaml"),
+        os.path.expanduser("~/.agents/config.yaml"),
+    ]
+    for path in candidates:
+        if not path:
+            continue
+        expanded = os.path.expanduser(path)
+        try:
+            with open(expanded, "r") as f:
+                config = yaml.safe_load(f) or {}
+                if isinstance(config, dict) and config.get("gemini_api_key"):
+                    return config.get("gemini_api_key")
+        except FileNotFoundError:
+            continue
+        except Exception as e:
+            print(f"Error reading config file {expanded}: {e}")
+    return None
 
 GEMINI_API_KEY = load_gemini_api_key()
 
@@ -45,7 +58,7 @@ class SearchThread(QThread):
 
     def run(self):
         if not GEMINI_API_KEY:
-            self.results_ready.emit("Error: Gemini API key not found.\n\nPlease add 'gemini_api_key' to ~/.agents/config.yaml")
+            self.results_ready.emit("Error: Gemini API key not found.\n\nPlease set GEMINI_API_KEY or add 'gemini_api_key' to ~/agents/config.yaml")
             return
 
         try:
@@ -159,6 +172,9 @@ class Launcher(QWidget):
     def perform_search(self):
         query = self.input_field.text()
         if not query:
+            return
+
+        if hasattr(self, "thread") and self.thread is not None and self.thread.isRunning():
             return
 
         self.results_area.setText("Asking Gemini...")

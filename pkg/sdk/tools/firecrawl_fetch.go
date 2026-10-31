@@ -11,9 +11,13 @@ import (
 
 	"github.com/Shonei/agents/pkg/config"
 	"github.com/Shonei/agents/pkg/sdk"
+	"github.com/Shonei/agents/pkg/utils"
 )
 
-const defaultFirecrawlBaseURL = "https://api.firecrawl.dev/v2"
+const (
+	defaultFirecrawlBaseURL = "https://api.firecrawl.dev/v2"
+	firecrawlMaxRespBytes   = 10 * 1024 * 1024
+)
 
 type FirecrawlFetchTool struct {
 	apiKey  string
@@ -174,7 +178,7 @@ func (f *FirecrawlFetchTool) Call(input map[string]interface{}) (interface{}, er
 		_ = resp.Body.Close()
 	}()
 
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, browseURLMaxLen+4096))
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, firecrawlMaxRespBytes))
 	if err != nil {
 		return "", fmt.Errorf("failed to read Firecrawl response: %w", err)
 	}
@@ -196,7 +200,7 @@ func (f *FirecrawlFetchTool) Call(input map[string]interface{}) (interface{}, er
 
 	output := formatFirecrawlOutput(in.URL, scrapeResp, in.IncludeHTML)
 	if len(output) > browseURLMaxLen {
-		output = output[:browseURLMaxLen] + "\n\n... (content truncated)"
+		output = utils.TruncateUTF8(output, browseURLMaxLen) + "\n\n... (content truncated)"
 	}
 
 	return output, nil

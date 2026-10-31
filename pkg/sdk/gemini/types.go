@@ -173,9 +173,17 @@ type UsageMetadata struct {
 
 // Embeddings
 
+const (
+	TaskTypeRetrievalDocument  = "RETRIEVAL_DOCUMENT"
+	TaskTypeRetrievalQuery     = "RETRIEVAL_QUERY"
+	TaskTypeCodeRetrievalQuery = "CODE_RETRIEVAL_QUERY"
+)
+
 // EmbedContentRequest represents the request body for the embedContent endpoint.
 type EmbedContentRequest struct {
 	Content         *Content `json:"content,omitempty"`
+	TaskType        string   `json:"taskType,omitempty"`
+	Title           string   `json:"title,omitempty"`
 	OutputDimension int      `json:"output_dimensionality,omitempty"`
 }
 

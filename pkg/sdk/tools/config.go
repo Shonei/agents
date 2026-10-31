@@ -15,7 +15,6 @@ func Tools() []sdk.AITool {
 		&ListDirTool{},
 		&BashTool{},
 		&StrReplaceEditorTool{},
-		&RagTool{},
 		&MemoryTool{},
 		&GithubPRDetailsTool{},
 		&GithubPRDiffTool{},

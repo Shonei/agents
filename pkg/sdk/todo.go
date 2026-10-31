@@ -49,7 +49,11 @@ func (t *TodoState) Add(description, status string) (*Task, error) {
 	}
 	t.tasks[id] = task
 
-	return task, nil
+	return &Task{
+		ID:          task.ID,
+		Description: task.Description,
+		Status:      task.Status,
+	}, nil
 }
 
 func (t *TodoState) Update(id, description, status string) (*Task, error) {
@@ -72,7 +76,11 @@ func (t *TodoState) Update(id, description, status string) (*Task, error) {
 		task.Status = status
 	}
 
-	return task, nil
+	return &Task{
+		ID:          task.ID,
+		Description: task.Description,
+		Status:      task.Status,
+	}, nil
 }
 
 func (t *TodoState) Remove(id string) error {
@@ -140,7 +148,12 @@ func (t *TodoState) GetTasks() []*Task {
 	var tasks []*Task
 	for _, id := range ids {
 		idStr := strconv.Itoa(id)
-		tasks = append(tasks, t.tasks[idStr])
+		t := t.tasks[idStr]
+		tasks = append(tasks, &Task{
+			ID:          t.ID,
+			Description: t.Description,
+			Status:      t.Status,
+		})
 	}
 
 	return tasks

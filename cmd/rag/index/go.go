@@ -44,6 +44,11 @@ func (s *GoStrategy) Chunk(path string, content string) ([]Chunk, error) {
 		case *ast.GenDecl:
 			if d.Tok == token.TYPE {
 				start := fset.Position(d.Pos()).Offset
+				if d.Doc != nil {
+					if docStart := fset.Position(d.Doc.Pos()).Offset; docStart >= 0 && docStart < start {
+						start = docStart
+					}
+				}
 				end := fset.Position(d.End()).Offset
 				if start >= 0 && end <= len(content) && start < end {
 					// Find the primary name and type
@@ -72,18 +77,17 @@ func (s *GoStrategy) Chunk(path string, content string) ([]Chunk, error) {
 			}
 		case *ast.FuncDecl:
 			start := fset.Position(d.Pos()).Offset
+			if d.Doc != nil {
+				if docStart := fset.Position(d.Doc.Pos()).Offset; docStart >= 0 && docStart < start {
+					start = docStart
+				}
+			}
 			end := fset.Position(d.End()).Offset
 			if start >= 0 && end <= len(content) && start < end {
 				name := d.Name.Name
 				if d.Recv != nil && len(d.Recv.List) > 0 {
-					// It's a method, try to get receiver type
-					switch t := d.Recv.List[0].Type.(type) {
-					case *ast.Ident:
-						name = t.Name + "." + name
-					case *ast.StarExpr:
-						if ident, ok := t.X.(*ast.Ident); ok {
-							name = "*" + ident.Name + "." + name
-						}
+					if recvName := receiverTypeName(d.Recv.List[0].Type); recvName != "" {
+						name = recvName + "." + name
 					}
 				}
 				chunks = append(chunks, Chunk{
@@ -102,4 +106,21 @@ func (s *GoStrategy) Chunk(path string, content string) ([]Chunk, error) {
 	}
 
 	return chunks, nil
+}
+
+func receiverTypeName(expr ast.Expr) string {
+	switch t := expr.(type) {
+	case *ast.Ident:
+		return t.Name
+	case *ast.StarExpr:
+		if inner := receiverTypeName(t.X); inner != "" {
+			return "*" + inner
+		}
+	case *ast.IndexExpr:
+		return receiverTypeName(t.X)
+	case *ast.IndexListExpr:
+		return receiverTypeName(t.X)
+	}
+
+	return ""
 }

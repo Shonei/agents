@@ -1,8 +1,10 @@
 package utils
 
 import (
-	"io"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func Test_parse(t *testing.T) {
@@ -22,17 +24,18 @@ func Test_parse(t *testing.T) {
 	</artefact>
 	`
 
-	tokens := NewTokenizer(input)
-	for {
-		token, err := tokens.NextToken()
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
+	tokens, err := Extract(input)
+	require.NoError(t, err)
+	require.Len(t, tokens, 7)
 
-			t.Fatal(err)
-		}
+	assert.Equal(t, ArtefactTypeCodeStart, tokens[0].Type)
+	assert.Equal(t, "travel-agent-upsert.json", tokens[0].Metadata["name"])
+	assert.Equal(t, "application/json", tokens[0].Metadata["contentType"])
 
-		t.Logf("Token: %+v", token)
-	}
+	assert.Equal(t, ArtefactTypeText, tokens[1].Type)
+	assert.Contains(t, tokens[1].Content, `"name": "travel-agent-upsert"`)
+
+	assert.Equal(t, ArtefactTypeCodeEnd, tokens[2].Type)
+	assert.Equal(t, ArtefactTypeText, tokens[3].Type)
+	assert.Equal(t, "some more words\n\t", tokens[3].Content)
 }

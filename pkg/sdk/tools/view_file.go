@@ -158,14 +158,14 @@ func (t *ViewFileTool) Call(input map[string]interface{}) (interface{}, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", sdk.NewAIError(fmt.Sprintf("failed to stat path: %s", path)).WithReason(err)
+			return "", sdk.NewAIError(fmt.Sprintf("failed to stat path: %s", displayPath)).WithReason(err)
 		}
 
 		return "", fmt.Errorf("failed to stat path: %w", err)
 	}
 
 	if info.IsDir() {
-		return "", sdk.NewAIError(fmt.Sprintf("path is a directory: %s", path))
+		return "", sdk.NewAIError(fmt.Sprintf("path is a directory: %s", displayPath))
 	}
 
 	data, err := os.ReadFile(path)
@@ -174,7 +174,7 @@ func (t *ViewFileTool) Call(input map[string]interface{}) (interface{}, error) {
 	}
 
 	if isBinary(data) {
-		return "", sdk.NewAIError(fmt.Sprintf("Cannot display binary file: %s (size: %s). Use a different tool for binary files.", path, formatFileSize(info.Size())))
+		return "", sdk.NewAIError(fmt.Sprintf("Cannot display binary file: %s (size: %s). Use a different tool for binary files.", displayPath, formatFileSize(info.Size())))
 	}
 
 	lines := strings.Split(string(data), "\n")

@@ -17,7 +17,7 @@ import (
 
 const browseURLMaxLen = 100000
 
-// BrowseURLTool renders a URL in headless Chromium and returns cleaned page
+// BrowseURLTool renders a URL in Chromium and returns cleaned page
 // content. It is a heavier fallback for docs pages that need JavaScript or
 // reject simple HTTP fetches.
 type BrowseURLTool struct {
@@ -136,7 +136,10 @@ func (b *BrowseURLTool) Call(input map[string]interface{}) (interface{}, error) 
 	if b.requireConfirmation {
 		color.New(color.FgYellow, color.Bold).Printf("\nYou are about to render the following URL in a %s browser:\n", browserMode)
 		color.Cyan("  %s", in.URL)
-		answer, _ := utils.AskUserConfirmation()
+		answer, err := utils.AskUserConfirmation()
+		if err != nil {
+			return "", fmt.Errorf("failed to read user confirmation: %w", err)
+		}
 		switch answer {
 		case utils.ToolExecutionYes:
 			// continue
@@ -197,8 +200,10 @@ func (b *BrowseURLTool) Call(input map[string]interface{}) (interface{}, error) 
 func extractBrowsedPage(html, fallbackTitle string) (*browsedPageContent, error) {
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(html))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to parse HTML document: %w", err)
 	}
+
+	doc.Find("script, style, nav, footer, header, noscript, svg, iframe, link[rel='stylesheet']").Remove()
 
 	title := strings.TrimSpace(doc.Find("title").First().Text())
 	if title == "" {
@@ -206,27 +211,25 @@ func extractBrowsedPage(html, fallbackTitle string) (*browsedPageContent, error)
 	}
 	description, _ := doc.Find("meta[name='description']").First().Attr("content")
 
-	doc.Find("script, style, nav, footer, header, noscript, svg, iframe, link[rel='stylesheet']").Remove()
-
 	selector, selection := selectMainContent(doc)
 	bodyFallback := selector == "body"
 
 	contentHTML, err := selection.Html()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to extract HTML from selection: %w", err)
 	}
 
 	converter := md.NewConverter("", true, nil)
 	markdown, err := converter.ConvertString(contentHTML)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to convert HTML to markdown: %w", err)
 	}
 
 	markdown = strings.TrimSpace(markdown)
 	originalLen := len(markdown)
 	truncated := false
 	if len(markdown) > browseURLMaxLen {
-		markdown = markdown[:browseURLMaxLen] + "\n... (content truncated)"
+		markdown = utils.TruncateUTF8(markdown, browseURLMaxLen) + "\n... (content truncated)"
 		truncated = true
 	}
 

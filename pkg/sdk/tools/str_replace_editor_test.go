@@ -4,6 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var testContest = `line 1
@@ -31,17 +34,8 @@ line 21`
 func TestEditFile_replace(t *testing.T) {
 	strReplaceEditor := &StrReplaceEditorTool{}
 
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Errorf("failed to get current directory: %v", err)
-	}
-
-	path := filepath.Join(cwd, "testfiles/test.txt")
-
-	err = os.WriteFile(path, []byte(testContest), 0o600)
-	if err != nil {
-		t.Errorf("failed to write test file: %v", err)
-	}
+	path := filepath.Join(t.TempDir(), "test.txt")
+	require.NoError(t, os.WriteFile(path, []byte(testContest), 0o600))
 
 	input := map[string]interface{}{
 		"command": "str_replace",
@@ -51,11 +45,12 @@ func TestEditFile_replace(t *testing.T) {
 	}
 
 	result, err := strReplaceEditor.Call(input)
-	if err != nil {
-		t.Errorf("failed to edit file: %v", err)
-	}
+	require.NoError(t, err)
+	assert.Contains(t, result, "Applied str_replace edit")
 
-	t.Log(result)
+	updated, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Contains(t, string(updated), "line 3\nnew\nline 8")
 }
 
 func TestEditFile_replace_new_lines(t *testing.T) {
@@ -71,17 +66,8 @@ import (
 )
 `
 
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Errorf("failed to get current directory: %v", err)
-	}
-
-	path := filepath.Join(cwd, "testfiles/new_lines.txt")
-
-	err = os.WriteFile(path, []byte(testContent), 0o600)
-	if err != nil {
-		t.Errorf("failed to write test file: %v", err)
-	}
+	path := filepath.Join(t.TempDir(), "new_lines.txt")
+	require.NoError(t, os.WriteFile(path, []byte(testContent), 0o600))
 
 	input := map[string]interface{}{
 		"command": "str_replace",
@@ -91,27 +77,19 @@ import (
 	}
 
 	result, err := strReplaceEditor.Call(input)
-	if err != nil {
-		t.Errorf("failed to edit file: %v", err)
-	}
+	require.NoError(t, err)
+	assert.Contains(t, result, "Applied str_replace edit")
 
-	t.Log(result)
+	updated, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Contains(t, string(updated), "\t\"fmt\"\n\t\"os\"\n\t\"strings\"\n")
 }
 
 func TestEditFile_insert(t *testing.T) {
 	strReplaceEditor := &StrReplaceEditorTool{}
 
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Errorf("failed to get current directory: %v", err)
-	}
-
-	path := filepath.Join(cwd, "testfiles/insert.txt")
-
-	err = os.WriteFile(path, []byte(testContest), 0o600)
-	if err != nil {
-		t.Errorf("failed to write test file: %v", err)
-	}
+	path := filepath.Join(t.TempDir(), "insert.txt")
+	require.NoError(t, os.WriteFile(path, []byte(testContest), 0o600))
 
 	input := map[string]interface{}{
 		"command":     "insert",
@@ -121,9 +99,28 @@ func TestEditFile_insert(t *testing.T) {
 	}
 
 	result, err := strReplaceEditor.Call(input)
-	if err != nil {
-		t.Errorf("failed to edit file: %v", err)
+	require.NoError(t, err)
+	assert.Contains(t, result, "Applied insert edit")
+
+	updated, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Contains(t, string(updated), "line 3\nnew\nline 4")
+}
+
+func TestEditFile_insert_negativeLine(t *testing.T) {
+	strReplaceEditor := &StrReplaceEditorTool{}
+
+	path := filepath.Join(t.TempDir(), "insert_neg.txt")
+	require.NoError(t, os.WriteFile(path, []byte(testContest), 0o600))
+
+	input := map[string]interface{}{
+		"command":     "insert",
+		"path":        path,
+		"insert_line": -5,
+		"new_str":     "new\n",
 	}
 
-	t.Log(result)
+	_, err := strReplaceEditor.Call(input)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "insert_line")
 }

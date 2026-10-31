@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -53,10 +54,16 @@ func NewSearchCommand(c *config.ConfigFactory) *cobra.Command {
 func (s *searchCommand) Run(cmd *cobra.Command, args []string) {
 	s.configFactory.LoadConfig()
 
-	fmt.Print("Search query: ")
-	query, err := utils.ReadUserInput()
-	if err != nil {
-		utils.NewExitError().WithMessage("failed to read search query").WithReason(err).Done()
+	var query string
+	if len(args) > 0 {
+		query = strings.TrimSpace(strings.Join(args, " "))
+	} else {
+		fmt.Print("Search query: ")
+		var err error
+		query, err = utils.ReadUserInput()
+		if err != nil {
+			utils.NewExitError().WithMessage("failed to read search query").WithReason(err).Done()
+		}
 	}
 
 	if s.store == "" {
@@ -74,6 +81,7 @@ func (s *searchCommand) Run(cmd *cobra.Command, args []string) {
 
 		s.store = abs
 	}
+	s.store = filepath.Clean(s.store)
 
 	store := s.configFactory.GetDB()
 
@@ -83,7 +91,7 @@ func (s *searchCommand) Run(cmd *cobra.Command, args []string) {
 		gemini.WithEmbeddingDim(storage.SearchVectorSize),
 	)
 
-	vec, err := g.Embedding(query)
+	vec, err := g.Embedding(query, gemini.WithTaskType(gemini.TaskTypeRetrievalQuery))
 	if err != nil {
 		utils.NewExitError().WithMessage("failed to create embedding for query").WithReason(err).Done()
 	}

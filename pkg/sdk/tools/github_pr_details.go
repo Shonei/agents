@@ -3,12 +3,25 @@ package tools
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"time"
 
 	"github.com/google/go-github/v62/github"
 
 	"github.com/Shonei/agents/pkg/config"
 	"github.com/Shonei/agents/pkg/sdk"
 )
+
+func newGitHubClient(c *config.ConfigFactory) *github.Client {
+	httpClient := &http.Client{Timeout: 30 * time.Second}
+	if c != nil {
+		if token := c.GetGitHubToken(); token != "" {
+			return github.NewClient(httpClient).WithAuthToken(token)
+		}
+	}
+
+	return github.NewClient(httpClient)
+}
 
 type GithubPRDetailsTool struct {
 	client *github.Client
@@ -23,12 +36,7 @@ func (t *GithubPRDetailsTool) Description() string {
 }
 
 func (t *GithubPRDetailsTool) Init(_ map[string]string, c *config.ConfigFactory) {
-	token := c.GetGitHubToken()
-	if token != "" {
-		t.client = github.NewClient(nil).WithAuthToken(token)
-	} else {
-		t.client = github.NewClient(nil)
-	}
+	t.client = newGitHubClient(c)
 }
 
 func (t *GithubPRDetailsTool) InputSchema() map[string]interface{} {
@@ -64,8 +72,8 @@ func (t *GithubPRDetailsTool) Call(input map[string]interface{}) (interface{}, e
 		return nil, err
 	}
 
-	if in.Owner == "" || in.Repo == "" || in.PRNumber == 0 {
-		return nil, sdk.NewAIError("owner, repo, and pr_number are required")
+	if in.Owner == "" || in.Repo == "" || in.PRNumber <= 0 {
+		return nil, sdk.NewAIError("owner, repo, and a positive pr_number are required")
 	}
 
 	if t.client == nil {

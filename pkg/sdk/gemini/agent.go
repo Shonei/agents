@@ -135,12 +135,33 @@ func NewAgent(opts ...AgentOption) *Agent {
 	return agent
 }
 
-func (a *Agent) Embedding(message string) ([]float32, error) {
+// EmbeddingOption configures an EmbedContentRequest.
+type EmbeddingOption func(*EmbedContentRequest)
+
+// WithTaskType sets the Gemini embedding task type (e.g. TaskTypeRetrievalDocument, TaskTypeRetrievalQuery).
+func WithTaskType(taskType string) EmbeddingOption {
+	return func(r *EmbedContentRequest) {
+		r.TaskType = taskType
+	}
+}
+
+// WithTitle sets an optional document title for TaskTypeRetrievalDocument embeddings.
+func WithTitle(title string) EmbeddingOption {
+	return func(r *EmbedContentRequest) {
+		r.Title = title
+	}
+}
+
+func (a *Agent) Embedding(message string, opts ...EmbeddingOption) ([]float32, error) {
 	req := &EmbedContentRequest{
 		Content: &Content{
 			Parts: []Part{{Text: message}},
 		},
 		OutputDimension: a.embeddingDim,
+	}
+
+	for _, opt := range opts {
+		opt(req)
 	}
 
 	var resp EmbedContentResponse
@@ -208,6 +229,7 @@ func (a *Agent) CreateMessage(request sdk.CreateMessageRequest) (*sdk.MessageRes
 		WithMethod(http.MethodPost).
 		WithHeader("x-goog-api-key", a.apiKey).
 		WithPath(urlPath).
+		WithRetry(retry).
 		JSONBody(geminiRequest).
 		Into(&response).
 		Do()
@@ -306,10 +328,12 @@ func (a *Agent) convertRequest(req sdk.CreateMessageRequest) (*GenerateContentRe
 			}
 		}
 
-		geminiReq.Contents = append(geminiReq.Contents, Content{
-			Role:  role,
-			Parts: parts,
-		})
+		if len(parts) > 0 {
+			geminiReq.Contents = append(geminiReq.Contents, Content{
+				Role:  role,
+				Parts: parts,
+			})
+		}
 	}
 
 	// Convert Tools
@@ -328,12 +352,15 @@ func (a *Agent) convertRequest(req sdk.CreateMessageRequest) (*GenerateContentRe
 	}
 
 	// Convert server-side tools (executed by Gemini, not by the SDK loop)
+	hasServerTools := false
 	for _, st := range req.ServerTools {
 		switch st.Name {
 		case sdk.ServerToolGoogleSearch:
 			geminiReq.Tools = append(geminiReq.Tools, Tool{GoogleSearch: &GoogleSearch{}})
+			hasServerTools = true
 		case sdk.ServerToolURLContext:
 			geminiReq.Tools = append(geminiReq.Tools, Tool{URLContext: &URLContext{}})
+			hasServerTools = true
 		}
 	}
 
@@ -341,7 +368,7 @@ func (a *Agent) convertRequest(req sdk.CreateMessageRequest) (*GenerateContentRe
 	// Gemini's functionCallingConfig governs the local function-declaration
 	// tools only; sending it when none are declared (server tools only)
 	// causes the API to reject the request, so guard on req.Tools here.
-	if len(req.ServerTools) > 0 {
+	if hasServerTools {
 		geminiReq.ToolConfig = ensureToolConfig(geminiReq.ToolConfig)
 		geminiReq.ToolConfig.IncludeServerSideToolInvocations = new(true)
 	}

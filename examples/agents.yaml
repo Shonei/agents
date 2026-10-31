@@ -266,8 +266,7 @@ agents:
         system-wide state without first explaining what and why and getting
         explicit user agreement.
       - **Research first.** For "how does X work in this codebase" questions,
-        search the filesystem directly via `bash` (`rg`, `grep`, `find`) — it's
-        faster and more accurate than the local RAG store. For external library,
+        search the filesystem directly via `bash` (`rg`, `grep`, `find`). For external library,
         API, or error-message questions, use `google_search` or `url_context`
         rather than guessing. Cite sources when an answer leans on external info.
       - **Memory.** Use `memory` only for things the user explicitly asks you to
@@ -853,4 +852,4 @@ agents:
 audit:
   enabled: true
   type: "database"
-db_path: "/Users/teodor.todorov/agents/db.sql"
+db_path: "~/agents/agents.db"

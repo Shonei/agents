@@ -16,14 +16,14 @@ Required for generating embeddings:
 export GEMINI_API_KEY="your-gemini-key"
 ```
 
-Or add it to your `~/.agents/config.yaml`. It needs to be an absolute path:
+Or add it to your `~/agents/config.yaml`:
 ```yaml
 gemini_api_key: "your-gemini-key"
 ```
 
 ### 2. Database Path
 
-Configure the database path in your `/path/to/your/agents.db`:
+Configure the database path in your `~/agents/config.yaml` (must be an absolute path):
 
 ```yaml
 db_path: "/path/to/your/agents.db"
@@ -250,9 +250,9 @@ Stores are named using the **absolute path** of the directory being indexed. Thi
 
 ### "DB not initialized, Did you remember to set 'db_path' in your config?"
 
-Add `db_path` to your `~/.agents/config.yaml`:
+Add `db_path` (as an absolute path) to your `~/agents/config.yaml`:
 ```yaml
-db_path: "agents.db"
+db_path: "/absolute/path/to/agents.db"
 ```
 
 ### "failed to create embedding"

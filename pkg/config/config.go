@@ -54,6 +54,7 @@ type Agent struct {
 	Temperature        *float64   `yaml:"temperature,omitempty"`
 	ResponseModalities []string   `yaml:"response_modalities,omitempty"`
 	ThinkingEnabled    bool       `yaml:"thinking_enabled,omitempty"`
+	ThinkingEffort     string     `yaml:"thinking_effort,omitempty"`
 	Tools              []ToolCall `yaml:"tools,omitempty"`
 
 	// Router-only fields. Populated when Kind == AgentKindRouter.

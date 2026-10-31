@@ -7,15 +7,13 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/fatih/color"
-
 	"github.com/Shonei/agents/pkg/config"
 	"github.com/Shonei/agents/pkg/sdk"
-	"github.com/Shonei/agents/pkg/utils"
 )
 
 type GitCheckoutPRTool struct {
 	requireConfirmation bool
+	io                  sdk.IO
 }
 
 func (t *GitCheckoutPRTool) Name() string {
@@ -27,10 +25,18 @@ func (t *GitCheckoutPRTool) Description() string {
 }
 
 func (t *GitCheckoutPRTool) Init(config map[string]string, _ *config.ConfigFactory) {
+	if t.io == nil {
+		t.io = sdk.NewNoopIO()
+	}
+
 	t.requireConfirmation = true
 	if val, ok := config["require_confirmation"]; ok && val == "false" {
 		t.requireConfirmation = false
 	}
+}
+
+func (t *GitCheckoutPRTool) SetIO(io sdk.IO) {
+	t.io = io
 }
 
 func (t *GitCheckoutPRTool) InputSchema() map[string]interface{} {
@@ -87,34 +93,39 @@ func (t *GitCheckoutPRTool) Call(input map[string]interface{}) (interface{}, err
 		return nil, err
 	}
 
-	if t.requireConfirmation {
-		color.New(color.FgYellow, color.Bold).Println("\nYou are about to clone and checkout the following PR:")
-		color.Cyan("  repo:   %s/%s", in.Owner, in.Repo)
-		color.Cyan("  pr:     #%d", in.PRNumber)
-		color.Cyan("  branch: %s", branchName)
-		color.Cyan("  ssh:    %s", sshURL)
-		if cloneDir != "" {
-			color.Cyan("  path:   %s", cloneDir)
-		} else {
-			color.Cyan("  path:   <temp dir>")
-		}
-		answer, err := utils.AskUserConfirmation()
-		if err != nil {
-			return nil, fmt.Errorf("failed to read user confirmation: %w", err)
-		}
-		switch answer {
-		case utils.ToolExecutionYes:
-			// continue
-		case utils.ToolExecutionSkip:
-			return map[string]interface{}{
-				"status":  "skipped",
-				"message": "PR checkout was skipped by the user.",
-			}, nil
-		case utils.ToolExecutionAbort:
-			utils.NewExitError().WithMessage("tool execution aborted by user").Done()
-		case utils.ToolExecutionUnknown:
-			utils.NewExitError().WithMessage("unknown user choice").Done()
-		}
+	pathLabel := "<temp dir>"
+	if cloneDir != "" {
+		pathLabel = cloneDir
+	}
+
+	answer, err := t.io.ConfirmTool(sdk.ToolConfirmation{
+		ToolName: t.Name(),
+		Prompt:   "You are about to clone and checkout the following PR:",
+		Details: []sdk.ToolConfirmationDetail{
+			{Key: "repo", Value: fmt.Sprintf("%s/%s", in.Owner, in.Repo)},
+			{Key: "pr", Value: fmt.Sprintf("#%d", in.PRNumber)},
+			{Key: "branch", Value: branchName},
+			{Key: "ssh", Value: sshURL},
+			{Key: "path", Value: pathLabel},
+		},
+		AutoConfirmed: !t.requireConfirmation,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to read user confirmation: %w", err)
+	}
+
+	switch answer {
+	case sdk.ToolExecutionYes:
+		// continue
+	case sdk.ToolExecutionSkip:
+		return map[string]interface{}{
+			"status":  "skipped",
+			"message": "PR checkout was skipped by the user.",
+		}, nil
+	case sdk.ToolExecutionAbort:
+		return nil, sdk.ErrToolAborted
+	case sdk.ToolExecutionUnknown:
+		return nil, fmt.Errorf("%w: unknown user choice", sdk.ErrToolAborted)
 	}
 
 	createdDir := false

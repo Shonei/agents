@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/Shonei/agents/pkg/sdk"
 	"github.com/Shonei/agents/pkg/utils"
@@ -30,6 +31,7 @@ type Agent struct {
 	maxContextTurns  int
 	temperature      float64
 	thinkingEnabled  bool
+	thinkingEffort   string
 	cachingEnabled   bool
 }
 
@@ -43,10 +45,24 @@ func WithAPIKey(apiKey string) AgentOption {
 	}
 }
 
-// WithThinking enables extended reasoning for models that support it.
+// WithThinking enables extended reasoning for models that support it with the
+// default effort ("medium").
 func WithThinking() AgentOption {
+	return WithThinkingEffort(ReasoningEffortMedium)
+}
+
+// WithThinkingEffort enables extended reasoning at the given effort ("low",
+// "medium", "high"). If effort is empty, it defaults to "medium".
+func WithThinkingEffort(effort string) AgentOption {
 	return func(a *Agent) {
 		a.thinkingEnabled = true
+		if effort == "" {
+			a.thinkingEffort = ReasoningEffortMedium
+
+			return
+		}
+
+		a.thinkingEffort = strings.ToLower(effort)
 	}
 }
 
@@ -178,7 +194,14 @@ func (a *Agent) convertRequest(req sdk.CreateMessageRequest) (*ChatCompletionReq
 	}
 
 	if a.thinkingEnabled {
-		openRouterReq.Reasoning = &ReasoningConfig{Enabled: true}
+		eff := a.thinkingEffort
+		if eff == "" {
+			eff = "medium"
+		}
+		openRouterReq.Reasoning = &ReasoningConfig{
+			Enabled: true,
+			Effort:  eff,
+		}
 	}
 
 	// System prompt becomes a leading system-role message. When caching is on

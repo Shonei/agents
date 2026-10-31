@@ -116,3 +116,36 @@ func TestProcessTools_SuccessIncludesName(t *testing.T) {
 	assert.Equal(t, "echo", results[0].Name)
 	assert.Equal(t, "ok", results[0].Content)
 }
+
+func TestProcessTools_AbortedIsHardError(t *testing.T) {
+	ai := newTestAI(&stubTool{name: "bash", err: ErrToolAborted})
+
+	results, err := ai.processTools(ResponseContentBlock{
+		Type: ContentTypeToolUse,
+		ID:   "call_5",
+		Name: "bash",
+	})
+	require.ErrorIs(t, err, ErrToolAborted)
+	assert.Empty(t, results)
+}
+
+type ioAwareStubTool struct {
+	stubTool
+	io IO
+}
+
+func (s *ioAwareStubTool) SetIO(io IO) {
+	s.io = io
+}
+
+func TestRegisterTool_PropagatesIO(t *testing.T) {
+	tool := &ioAwareStubTool{stubTool: stubTool{name: "aware"}}
+	ai := newTestAI(tool)
+
+	require.NotNil(t, tool.io)
+	assert.Equal(t, ai.IO(), tool.io)
+
+	customIO := NewStdIO(StdIOOptions{Quiet: true})
+	ai.SetIO(customIO)
+	assert.Equal(t, customIO, tool.io)
+}

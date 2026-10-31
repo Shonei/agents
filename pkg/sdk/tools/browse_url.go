@@ -7,7 +7,6 @@ import (
 
 	md "github.com/JohannesKaufmann/html-to-markdown"
 	"github.com/PuerkitoBio/goquery"
-	"github.com/fatih/color"
 
 	"github.com/Shonei/agents/pkg/config"
 	"github.com/Shonei/agents/pkg/sdk"
@@ -22,6 +21,7 @@ const browseURLMaxLen = 100000
 // reject simple HTTP fetches.
 type BrowseURLTool struct {
 	requireConfirmation bool
+	io                  sdk.IO
 }
 
 func (b *BrowseURLTool) Name() string {
@@ -33,10 +33,18 @@ func (b *BrowseURLTool) Description() string {
 }
 
 func (b *BrowseURLTool) Init(config map[string]string, _ *config.ConfigFactory) {
+	if b.io == nil {
+		b.io = sdk.NewNoopIO()
+	}
+
 	b.requireConfirmation = true
 	if val, ok := config["require_confirmation"]; ok && val == "false" {
 		b.requireConfirmation = false
 	}
+}
+
+func (b *BrowseURLTool) SetIO(io sdk.IO) {
+	b.io = io
 }
 
 func (b *BrowseURLTool) InputSchema() map[string]interface{} {
@@ -133,26 +141,26 @@ func (b *BrowseURLTool) Call(input map[string]interface{}) (interface{}, error) 
 		browserMode = "visible"
 	}
 
-	if b.requireConfirmation {
-		color.New(color.FgYellow, color.Bold).Printf("\nYou are about to render the following URL in a %s browser:\n", browserMode)
-		color.Cyan("  %s", in.URL)
-		answer, err := utils.AskUserConfirmation()
-		if err != nil {
-			return "", fmt.Errorf("failed to read user confirmation: %w", err)
-		}
-		switch answer {
-		case utils.ToolExecutionYes:
-			// continue
-		case utils.ToolExecutionSkip:
-			return "<exitcode>1</exitcode><output>Skipped by user</output>", nil
-		case utils.ToolExecutionAbort:
-			utils.NewExitError().WithMessage("tool execution aborted by user").Done()
-		case utils.ToolExecutionUnknown:
-			utils.NewExitError().WithMessage("unknown user choice").Done()
-		}
-	} else {
-		color.New(color.FgYellow, color.Bold).Printf("\nRendering URL in %s browser (auto-confirmed):\n", browserMode)
-		color.Cyan("  %s", in.URL)
+	answer, err := b.io.ConfirmTool(sdk.ToolConfirmation{
+		ToolName:      b.Name(),
+		Prompt:        fmt.Sprintf("You are about to render the following URL in a %s browser:", browserMode),
+		AutoPrompt:    fmt.Sprintf("Rendering URL in %s browser (auto-confirmed):", browserMode),
+		Details:       []sdk.ToolConfirmationDetail{{Value: in.URL}},
+		AutoConfirmed: !b.requireConfirmation,
+	})
+	if err != nil {
+		return "", fmt.Errorf("failed to read user confirmation: %w", err)
+	}
+
+	switch answer {
+	case sdk.ToolExecutionYes:
+		// continue
+	case sdk.ToolExecutionSkip:
+		return "<exitcode>1</exitcode><output>Skipped by user</output>", nil
+	case sdk.ToolExecutionAbort:
+		return "", sdk.ErrToolAborted
+	case sdk.ToolExecutionUnknown:
+		return "", fmt.Errorf("%w: unknown user choice", sdk.ErrToolAborted)
 	}
 
 	rendered, err := browser.FetchURL(browser.FetchOptions{

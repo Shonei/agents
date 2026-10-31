@@ -99,13 +99,11 @@ func (a *engage) Run(cmd *cobra.Command, args []string) {
 func (a *engage) buildAgent(agent config.Agent, auditLogger audit.Logger, silentPrompt bool, depth int, parentSessionID string) *sdk.AI {
 	aiAudit := audit.NewAudit(auditLogger)
 	aiSDK := sdk.NewAI(a.newModelAgent(agent), aiAudit)
-	aiSDK.SetHideThinking(a.configFactory.Config.HideThinking)
-	aiSDK.SetHideGrounding(a.configFactory.Config.HideGrounding)
-
-	// If this is a sub-agent, set it to quiet mode to suppress terminal output
-	if depth > 0 {
-		aiSDK.SetQuiet(true)
-	}
+	aiSDK.SetIO(sdk.NewStdIO(sdk.StdIOOptions{
+		HideThinking:  a.configFactory.Config.HideThinking,
+		HideGrounding: a.configFactory.Config.HideGrounding,
+		Quiet:         depth > 0,
+	}))
 
 	type pendingSubAgent struct {
 		tool *agentTool
@@ -218,7 +216,7 @@ func (a *engage) buildRouter(name string, agent config.Agent, auditLogger audit.
 	routerAudit := audit.NewAudit(auditLogger)
 	routerAudit.User(sdk.SynthesizeRouterPrompt(name, meta, routes, agent.Classifier.Model), "", nil, nil)
 
-	return sdk.NewRouterAI(
+	router := sdk.NewRouterAI(
 		name,
 		routes,
 		meta,
@@ -227,6 +225,12 @@ func (a *engage) buildRouter(name string, agent config.Agent, auditLogger audit.
 		agent.Classifier.ConfidenceThreshold,
 		routerAudit,
 	)
+	router.SetIO(sdk.NewStdIO(sdk.StdIOOptions{
+		HideThinking:  a.configFactory.Config.HideThinking,
+		HideGrounding: a.configFactory.Config.HideGrounding,
+	}))
+
+	return router
 }
 
 // newModelAgent resolves the agent's model string to a provider-backed

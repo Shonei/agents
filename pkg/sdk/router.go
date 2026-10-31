@@ -7,10 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/fatih/color"
-
 	"github.com/Shonei/agents/pkg/sdk/audit"
-	"github.com/Shonei/agents/pkg/utils"
 )
 
 // handoffPrefix marks the synthetic user message injected at the head of
@@ -65,6 +62,7 @@ type RouterAI struct {
 	threshold  float64
 	history    []InputMessage
 	audit      *audit.Audit
+	io         IO
 }
 
 // NewRouterAI constructs a router. The caller is responsible for:
@@ -91,7 +89,22 @@ func NewRouterAI(
 		current:    defaultRoute,
 		threshold:  confidenceThreshold,
 		audit:      aud,
+		io:         NewNoopIO(),
 	}
+}
+
+// SetIO configures the IO implementation for this router.
+func (r *RouterAI) SetIO(io IO) {
+	if io == nil {
+		io = NewNoopIO()
+	}
+
+	r.io = io
+}
+
+// IO returns the router's currently configured IO implementation.
+func (r *RouterAI) IO() IO {
+	return r.io
 }
 
 // Audit exposes the shared audit handle so callers can register the
@@ -150,7 +163,7 @@ func shortHash(s string) string {
 // Chat owns the user-input loop and drives the routing/handoff state
 // machine. Mirrors (*AI).Chat for symmetry with the non-router path.
 func (r *RouterAI) Chat(initial string) (string, error) {
-	fmt.Println("Chat started. Press Ctrl+C to exit.")
+	r.io.ChatStarted()
 
 	if _, ok := r.routes[r.current]; !ok {
 		return "", fmt.Errorf("router %q: default route %q is not registered", r.name, r.current)
@@ -158,7 +171,7 @@ func (r *RouterAI) Chat(initial string) (string, error) {
 
 	msg := initial
 	if msg == "" {
-		input, err := utils.GatherUserContent()
+		input, err := r.io.ReadUserMessage()
 		if err != nil {
 			return "", err
 		}
@@ -180,7 +193,7 @@ func (r *RouterAI) Chat(initial string) (string, error) {
 			return "", err
 		}
 
-		next, err := utils.GatherUserContent()
+		next, err := r.io.ReadUserMessage()
 		if err != nil {
 			return "", err
 		}
@@ -208,7 +221,7 @@ func (r *RouterAI) handleTurn(userMsg string) error {
 		// Classifier failures are non-fatal: stick with the current
 		// route, log the error as a low-confidence "stay", and proceed
 		// so the user is not blocked. The audit log captures the reason.
-		color.New(color.FgYellow).Printf("router: classifier error, staying on %q: %v\n", r.current, err)
+		r.io.Warn("router: classifier error, staying on %q: %v", r.current, err)
 
 		pick = RouteSelection{Route: r.current, Confidence: 0, Reason: "classifier error: " + err.Error()}
 	}
@@ -250,7 +263,7 @@ func (r *RouterAI) handleTurn(userMsg string) error {
 // replaces the working history with a single synthetic user message
 // carrying that summary. The user's actual new message is appended by
 // handleTurn after this returns. The pick is threaded through purely so
-// the on-terminal log can show the classifier's reason for the switch.
+// the IO output can show the classifier's reason for the switch.
 func (r *RouterAI) handoff(pick RouteSelection) error {
 	from := r.current
 	toRoute := pick.Route
@@ -275,7 +288,7 @@ func (r *RouterAI) handoff(pick RouteSelection) error {
 		summary = s
 	}
 
-	logHandoff(from, toRoute, pick)
+	r.io.RouteHandoff(from, toRoute, pick)
 
 	r.audit.LogEvent(audit.Event{
 		Type: audit.HandoffEvent,
@@ -298,20 +311,4 @@ func (r *RouterAI) handoff(pick RouteSelection) error {
 	r.current = toRoute
 
 	return nil
-}
-
-// logHandoff prints a one-line, human-readable record of a route switch.
-// The full structured record (including the generated summary) still
-// lands in the audit log via HandoffEvent; this is purely for the user
-// running the CLI to see what just happened and why.
-func logHandoff(from, to string, pick RouteSelection) {
-	reason := strings.TrimSpace(pick.Reason)
-	if reason == "" {
-		color.New(color.FgYellow, color.Bold).Printf("Handoff: %s -> %s (confidence %.2f)\n", from, to, pick.Confidence)
-
-		return
-	}
-
-	color.New(color.FgYellow, color.Bold).Printf("Handoff: %s -> %s (confidence %.2f) -- %s\n",
-		from, to, pick.Confidence, reason)
 }

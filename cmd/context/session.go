@@ -68,7 +68,6 @@ func summarizerAI(c *config.ConfigFactory, agentName, modelOverride string) (*sd
 	}
 
 	ai := sdk.NewAI(modelAgent, audit.NewAudit(audit.NewNoopLogger()))
-	ai.SetQuiet(true)
 
 	return ai, agentCfg, nil
 }

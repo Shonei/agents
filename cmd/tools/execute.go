@@ -79,6 +79,9 @@ func (e *executeCommand) Run(cmd *cobra.Command, args []string) {
 	input := parseParams(params)
 
 	foundTool.Init(nil, e.configFactory)
+	if awareTool, ok := foundTool.(sdk.IOAwareTool); ok {
+		awareTool.SetIO(sdk.NewStdIO(sdk.StdIOOptions{}))
+	}
 
 	result, err := foundTool.Call(input)
 	if err != nil {

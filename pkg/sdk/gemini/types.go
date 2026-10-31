@@ -5,6 +5,8 @@ const (
 	RoleUser  = "user"
 	RoleModel = "model"
 
+	ModelGemini4Argon              = "gemini-4-argon"
+	ModelGemini38Flash             = "gemini-3.8-flash"
 	ModelGemini36Flash             = "gemini-3.6-flash"
 	ModelGemini35Flash             = "gemini-3.5-flash"
 	ModelGemini35FlashLite         = "gemini-3.5-flash-lite"
@@ -104,10 +106,17 @@ type GenerationConfig struct {
 	ResponseModalities []string        `json:"responseModalities,omitempty"`
 }
 
+const (
+	ThinkingLevelMinimal = "MINIMAL"
+	ThinkingLevelLow     = "LOW"
+	ThinkingLevelMedium  = "MEDIUM"
+	ThinkingLevelHigh    = "HIGH"
+)
+
 type ThinkingConfig struct {
-	IncludeThoughts bool `json:"includeThoughts,omitempty"`
-	ThinkingBudget  int  `json:"thinkingBudget,omitempty"`
-	ThinkingLevel   int  `json:"thinkingLevel,omitempty"`
+	IncludeThoughts bool   `json:"includeThoughts,omitempty"`
+	ThinkingBudget  int    `json:"thinkingBudget,omitempty"`
+	ThinkingLevel   string `json:"thinkingLevel,omitempty"`
 }
 
 // GenerateContentResponse represents the response from generating content

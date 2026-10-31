@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/Shonei/agents/pkg/sdk"
 	"github.com/Shonei/agents/pkg/utils"
@@ -30,6 +31,7 @@ type Agent struct {
 	embeddingDim       int
 	responseModalities []string
 	thinkingEnabled    bool
+	thinkingLevel      string
 }
 
 // AgentOption is a functional option for configuring the Agent
@@ -42,9 +44,21 @@ func WithAPIKey(apiKey string) AgentOption {
 	}
 }
 
+// WithThinking enables thinking with the default MEDIUM thinking level.
 func WithThinking() AgentOption {
+	return WithThinkingEffort(ThinkingLevelMedium)
+}
+
+// WithThinkingEffort enables thinking and sets the thinking effort level
+// (e.g. "minimal", "low", "medium", "high"). Empty effort defaults to MEDIUM.
+func WithThinkingEffort(effort string) AgentOption {
 	return func(a *Agent) {
 		a.thinkingEnabled = true
+		lvl := strings.ToUpper(strings.TrimSpace(effort))
+		if lvl == "" {
+			lvl = ThinkingLevelMedium
+		}
+		a.thinkingLevel = lvl
 	}
 }
 
@@ -215,8 +229,13 @@ func (a *Agent) CreateMessage(request sdk.CreateMessageRequest) (*sdk.MessageRes
 	geminiRequest.GenerationConfig.ResponseModalities = a.responseModalities
 
 	if a.thinkingEnabled {
+		lvl := a.thinkingLevel
+		if lvl == "" {
+			lvl = ThinkingLevelMedium
+		}
 		geminiRequest.GenerationConfig.ThinkingConfig = &ThinkingConfig{
 			IncludeThoughts: true,
+			ThinkingLevel:   lvl,
 		}
 	}
 
@@ -248,6 +267,17 @@ func (a *Agent) convertRequest(req sdk.CreateMessageRequest) (*GenerateContentRe
 			MaxOutputTokens: a.maxTokens,
 			Temperature:     a.temperature,
 		},
+	}
+
+	if a.thinkingEnabled {
+		lvl := a.thinkingLevel
+		if lvl == "" {
+			lvl = ThinkingLevelMedium
+		}
+		geminiReq.GenerationConfig.ThinkingConfig = &ThinkingConfig{
+			IncludeThoughts: true,
+			ThinkingLevel:   lvl,
+		}
 	}
 
 	if req.System != "" {

@@ -2,18 +2,20 @@ package tools
 
 import (
 	"fmt"
-	"os"
 	"strings"
 
 	md "github.com/JohannesKaufmann/html-to-markdown"
 	"github.com/PuerkitoBio/goquery"
 
 	"github.com/Shonei/agents/pkg/config"
+	"github.com/Shonei/agents/pkg/sdk"
 	"github.com/Shonei/agents/pkg/utils"
 )
 
 // FetchURLTool fetches the content of a URL
-type FetchURLTool struct{}
+type FetchURLTool struct {
+	io sdk.IO
+}
 
 func (f *FetchURLTool) Name() string {
 	return "fetch_url"
@@ -24,6 +26,13 @@ func (f *FetchURLTool) Description() string {
 }
 
 func (f *FetchURLTool) Init(_ map[string]string, _ *config.ConfigFactory) {
+	if f.io == nil {
+		f.io = sdk.NewNoopIO()
+	}
+}
+
+func (f *FetchURLTool) SetIO(io sdk.IO) {
+	f.io = io
 }
 
 func (f *FetchURLTool) InputSchema() map[string]interface{} {
@@ -72,7 +81,9 @@ func (f *FetchURLTool) Call(input map[string]interface{}) (interface{}, error) {
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(content))
 	if err != nil {
 		// If parsing fails, we proceed with raw content to at least try markdown conversion
-		fmt.Fprintf(os.Stderr, "failed to parse HTML with goquery: %v\n", err)
+		if f.io != nil {
+			f.io.Warn("failed to parse HTML with goquery: %v", err)
+		}
 	} else {
 		// Remove noise elements before extracting title so inline <svg><title> is ignored
 		doc.Find("script, style, nav, footer, header, noscript, svg, iframe, link[rel='stylesheet']").Remove()
@@ -110,11 +121,5 @@ func (f *FetchURLTool) Call(input map[string]interface{}) (interface{}, error) {
 	sb.WriteString("URL: " + url + "\n\n")
 	sb.WriteString(content)
 
-	finalContent := sb.String()
-
-	if os.Getenv("DEBUG") != "" {
-		fmt.Println(finalContent)
-	}
-
-	return finalContent, nil
+	return sb.String(), nil
 }

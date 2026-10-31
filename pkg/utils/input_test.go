@@ -3,7 +3,6 @@ package utils
 import (
 	"io"
 	"os"
-	"strings"
 	"testing"
 )
 
@@ -69,71 +68,5 @@ func TestReadMultilineInput(t *testing.T) {
 				t.Errorf("ReadMultilineInput() = %q, want %q", got, tt.expected)
 			}
 		})
-	}
-}
-
-func TestGatherUserContent_MultiLinePastedInput(t *testing.T) {
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("Failed to create pipe: %v", err)
-	}
-
-	oldStdin := os.Stdin
-	defer func() { os.Stdin = oldStdin }()
-	os.Stdin = r
-
-	go func() {
-		defer w.Close()
-		_, _ = io.WriteString(w, "First line\nSecond line\nThird line\n\n")
-	}()
-
-	got, err := GatherUserContent()
-	if err != nil {
-		t.Fatalf("GatherUserContent() error = %v", err)
-	}
-
-	want := "First line\nSecond line\nThird line\n"
-	if got != want {
-		t.Errorf("GatherUserContent() = %q, want %q", got, want)
-	}
-}
-
-func TestAskUserConfirmation(t *testing.T) {
-	testCases := []struct {
-		input    string
-		expected ToolExecutionChoice
-	}{
-		{"y\n", ToolExecutionYes},
-		{"YES\n", ToolExecutionYes},
-		{"s\n", ToolExecutionSkip},
-		{"SKIP\n", ToolExecutionSkip},
-		{"a\n", ToolExecutionAbort},
-		{"ABORT\n", ToolExecutionAbort},
-		{"other\n", ToolExecutionUnknown},
-	}
-
-	for _, tc := range testCases {
-		r, w, err := os.Pipe()
-		if err != nil {
-			t.Fatalf("Failed to create pipe: %v", err)
-		}
-
-		oldStdin := os.Stdin
-		os.Stdin = r
-
-		_, _ = io.WriteString(w, tc.input)
-		_ = w.Close()
-
-		got, err := AskUserConfirmation()
-		os.Stdin = oldStdin
-		_ = r.Close()
-
-		if err != nil {
-			t.Fatalf("AskUserConfirmation(%q) unexpected error: %v", tc.input, err)
-		}
-
-		if got != tc.expected {
-			t.Errorf("AskUserConfirmation(%q) = %v, want %v", strings.TrimSpace(tc.input), got, tc.expected)
-		}
 	}
 }

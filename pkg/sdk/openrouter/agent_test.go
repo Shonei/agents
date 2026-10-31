@@ -221,3 +221,39 @@ func TestConvertResponse(t *testing.T) {
 	assert.Equal(t, 10, resp.Usage.InputTokens)
 	assert.Equal(t, 5, resp.Usage.OutputTokens)
 }
+
+func TestConvertRequest_ThinkingEffort(t *testing.T) {
+	t.Run("defaults to medium with WithThinking", func(t *testing.T) {
+		a := NewAgent(WithThinking())
+
+		req, err := a.convertRequest(sdk.CreateMessageRequest{
+			Messages: []sdk.InputMessage{sdk.NewTextMessage(sdk.RoleUser, "hi")},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, req.Reasoning)
+		assert.True(t, req.Reasoning.Enabled)
+		assert.Equal(t, ReasoningEffortMedium, req.Reasoning.Effort)
+	})
+
+	t.Run("defaults to medium when effort is empty", func(t *testing.T) {
+		a := NewAgent(WithThinkingEffort(""))
+
+		req, err := a.convertRequest(sdk.CreateMessageRequest{
+			Messages: []sdk.InputMessage{sdk.NewTextMessage(sdk.RoleUser, "hi")},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, req.Reasoning)
+		assert.Equal(t, ReasoningEffortMedium, req.Reasoning.Effort)
+	})
+
+	t.Run("sets custom effort and lowercases it", func(t *testing.T) {
+		a := NewAgent(WithThinkingEffort("HIGH"))
+
+		req, err := a.convertRequest(sdk.CreateMessageRequest{
+			Messages: []sdk.InputMessage{sdk.NewTextMessage(sdk.RoleUser, "hi")},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, req.Reasoning)
+		assert.Equal(t, ReasoningEffortHigh, req.Reasoning.Effort)
+	})
+}

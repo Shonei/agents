@@ -189,3 +189,39 @@ func TestEmbeddingOptions(t *testing.T) {
 	assert.Equal(t, 768, req.OutputDimension)
 }
 
+func TestConvertRequest_ThinkingEffort(t *testing.T) {
+	t.Run("defaults to MEDIUM with WithThinking", func(t *testing.T) {
+		a := NewAgent(WithThinking())
+
+		req, err := a.convertRequest(sdk.CreateMessageRequest{
+			Messages: []sdk.InputMessage{sdk.NewTextMessage(sdk.RoleUser, "hi")},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, req.GenerationConfig)
+		require.NotNil(t, req.GenerationConfig.ThinkingConfig)
+		assert.True(t, req.GenerationConfig.ThinkingConfig.IncludeThoughts)
+		assert.Equal(t, ThinkingLevelMedium, req.GenerationConfig.ThinkingConfig.ThinkingLevel)
+	})
+
+	t.Run("defaults to MEDIUM when effort is empty", func(t *testing.T) {
+		a := NewAgent(WithThinkingEffort(""))
+
+		req, err := a.convertRequest(sdk.CreateMessageRequest{
+			Messages: []sdk.InputMessage{sdk.NewTextMessage(sdk.RoleUser, "hi")},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, req.GenerationConfig.ThinkingConfig)
+		assert.Equal(t, ThinkingLevelMedium, req.GenerationConfig.ThinkingConfig.ThinkingLevel)
+	})
+
+	t.Run("sets custom effort and uppercases it", func(t *testing.T) {
+		a := NewAgent(WithThinkingEffort("high"))
+
+		req, err := a.convertRequest(sdk.CreateMessageRequest{
+			Messages: []sdk.InputMessage{sdk.NewTextMessage(sdk.RoleUser, "hi")},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, req.GenerationConfig.ThinkingConfig)
+		assert.Equal(t, ThinkingLevelHigh, req.GenerationConfig.ThinkingConfig.ThinkingLevel)
+	})
+}

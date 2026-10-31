@@ -35,8 +35,8 @@ func newGemini(c *config.ConfigFactory, agent config.Agent) sdk.Agent {
 		gemini.WithModel(agent.Model),
 	}
 
-	if agent.ThinkingEnabled {
-		opts = append(opts, gemini.WithThinking())
+	if agent.ThinkingEnabled || agent.ThinkingEffort != "" {
+		opts = append(opts, gemini.WithThinkingEffort(agent.ThinkingEffort))
 	}
 
 	if agent.MaxTokens != nil {
@@ -68,8 +68,8 @@ func newOpenRouter(c *config.ConfigFactory, agent config.Agent) sdk.Agent {
 		openrouter.WithModel(agent.Model),
 	}
 
-	if agent.ThinkingEnabled {
-		opts = append(opts, openrouter.WithThinking())
+	if agent.ThinkingEnabled || agent.ThinkingEffort != "" {
+		opts = append(opts, openrouter.WithThinkingEffort(agent.ThinkingEffort))
 	}
 
 	if agent.MaxTokens != nil {

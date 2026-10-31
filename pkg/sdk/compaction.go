@@ -4,21 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
-	"github.com/fatih/color"
-
 	"github.com/Shonei/agents/pkg/sdk/audit"
 )
-
-// warnf reports a recoverable problem on stderr. Warnings go to stderr rather
-// than stdout so they stay visible when the agent's own output is piped, and
-// are not suppressed by quiet mode: quiet hides routine progress, not failures.
-func warnf(format string, args ...any) {
-	color.New(color.FgYellow, color.Bold).Fprintf(os.Stderr, "Warning: "+format+"\n", args...)
-}
 
 const (
 	// defaultKeepLastTurns is the number of recent user-text turn boundaries
@@ -123,12 +113,7 @@ func (a *AI) maybeCompact(messages *[]InputMessage) (bool, error) {
 	toEvict := body[:cut]
 	tail := body[cut:]
 
-	if !a.quiet {
-		color.New(color.FgYellow, color.Bold).Printf(
-			"Compacting conversation: %d tokens > %d budget, summarizing %d/%d messages\n",
-			a.lastInputTokens, budget, len(toEvict), len(*messages),
-		)
-	}
+	a.io.Compacting(a.lastInputTokens, budget, len(toEvict), len(*messages))
 
 	summary, err := a.SummarizeForCompaction(a.rollingSummary, toEvict)
 	if err != nil {

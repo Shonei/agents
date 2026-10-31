@@ -4,16 +4,14 @@ import (
 	"fmt"
 	"os/exec"
 
-	"github.com/fatih/color"
-
 	"github.com/Shonei/agents/pkg/config"
 	"github.com/Shonei/agents/pkg/sdk"
-	"github.com/Shonei/agents/pkg/utils"
 )
 
 // BashTool is given an input command and executes it
 type BashTool struct {
 	requireConfirmation bool
+	io                  sdk.IO
 }
 
 func (b *BashTool) Name() string {
@@ -25,10 +23,18 @@ func (b *BashTool) Description() string {
 }
 
 func (b *BashTool) Init(config map[string]string, _ *config.ConfigFactory) {
+	if b.io == nil {
+		b.io = sdk.NewNoopIO()
+	}
+
 	b.requireConfirmation = true
 	if val, ok := config["require_confirmation"]; ok && val == "false" {
 		b.requireConfirmation = false
 	}
+}
+
+func (b *BashTool) SetIO(io sdk.IO) {
+	b.io = io
 }
 
 func (b *BashTool) InputSchema() map[string]interface{} {
@@ -51,26 +57,26 @@ func (b *BashTool) Call(input map[string]interface{}) (interface{}, error) {
 		return "", sdk.NewAIError("command must be a string")
 	}
 
-	if b.requireConfirmation {
-		color.New(color.FgYellow, color.Bold).Println("\nYou are about to execute the following command:")
-		color.Cyan("  %s", command)
-		answer, err := utils.AskUserConfirmation()
-		if err != nil {
-			return "", fmt.Errorf("failed to read user confirmation: %w", err)
-		}
-		switch answer {
-		case utils.ToolExecutionYes:
-			// continue
-		case utils.ToolExecutionSkip:
-			return "<exitcode>1</exitcode><output>Skipped by user</output>", nil
-		case utils.ToolExecutionAbort:
-			utils.NewExitError().WithMessage("tool execution aborted by user").Done()
-		case utils.ToolExecutionUnknown:
-			utils.NewExitError().WithMessage("unknown user choice").Done()
-		}
-	} else {
-		color.New(color.FgYellow, color.Bold).Println("\nExecuting command (auto-confirmed):")
-		color.Cyan("  %s", command)
+	answer, err := b.io.ConfirmTool(sdk.ToolConfirmation{
+		ToolName:      b.Name(),
+		Prompt:        "You are about to execute the following command:",
+		AutoPrompt:    "Executing command (auto-confirmed):",
+		Details:       []sdk.ToolConfirmationDetail{{Value: command}},
+		AutoConfirmed: !b.requireConfirmation,
+	})
+	if err != nil {
+		return "", fmt.Errorf("failed to read user confirmation: %w", err)
+	}
+
+	switch answer {
+	case sdk.ToolExecutionYes:
+		// continue
+	case sdk.ToolExecutionSkip:
+		return "<exitcode>1</exitcode><output>Skipped by user</output>", nil
+	case sdk.ToolExecutionAbort:
+		return "", sdk.ErrToolAborted
+	case sdk.ToolExecutionUnknown:
+		return "", fmt.Errorf("%w: unknown user choice", sdk.ErrToolAborted)
 	}
 
 	// Execute the command

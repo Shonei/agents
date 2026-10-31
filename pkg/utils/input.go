@@ -2,11 +2,8 @@ package utils
 
 import (
 	"bufio"
-	"fmt"
 	"os"
 	"strings"
-
-	"github.com/fatih/color"
 )
 
 var (
@@ -51,65 +48,4 @@ func ReadUserInput() (string, error) {
 	input := scanner.Text()
 
 	return input, scanner.Err()
-}
-
-// ToolExecutionChoice represents the user's choice for tool execution
-type ToolExecutionChoice int
-
-const (
-	ToolExecutionUnknown ToolExecutionChoice = iota
-	ToolExecutionYes
-	ToolExecutionSkip
-	ToolExecutionAbort
-)
-
-func GatherUserContent() (string, error) {
-	var userInput string
-
-	fmt.Print("\n> ")
-	for {
-		nextMessage, err := ReadUserInput()
-		if err != nil {
-			return "", fmt.Errorf("error reading input: %w", err)
-		}
-
-		if nextMessage == "" {
-			break
-		}
-
-		userInput += nextMessage + "\n"
-		fmt.Print("> ")
-	}
-
-	return userInput, nil
-}
-
-// AskUserConfirmation prompts the user for confirmation to execute a tool
-func AskUserConfirmation() (ToolExecutionChoice, error) {
-	color.New(color.FgYellow, color.Bold).Print("Execute this tool? ")
-	color.New(color.FgYellow, color.Bold).Print("[Y]es / [S]kip / [A]bort: ")
-
-	scanner := getStdinScanner()
-	scanner.Scan()
-	input := strings.ToLower(strings.TrimSpace(scanner.Text()))
-
-	if err := scanner.Err(); err != nil {
-		return ToolExecutionAbort, err
-	}
-
-	answer := ToolExecutionUnknown
-
-	switch input {
-	case "y", "yes":
-		answer = ToolExecutionYes
-	case "s", "skip":
-		answer = ToolExecutionSkip
-	case "a", "abort":
-		answer = ToolExecutionAbort
-	}
-
-	// I just want a new line after this
-	fmt.Println()
-
-	return answer, nil
 }

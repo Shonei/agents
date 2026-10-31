@@ -22,6 +22,8 @@ type add struct {
 }
 
 var modelNames = []string{
+	gemini.ModelGemini4Argon,
+	gemini.ModelGemini38Flash,
 	gemini.ModelGemini36Flash,
 	gemini.ModelGemini35Flash,
 	gemini.ModelGemini35FlashLite,

@@ -52,6 +52,13 @@ type ChatCompletionRequest struct {
 	Stream      bool             `json:"stream,omitempty"`
 }
 
+// Reasoning effort levels for OpenRouter's ReasoningConfig.
+const (
+	ReasoningEffortLow    = "low"
+	ReasoningEffortMedium = "medium"
+	ReasoningEffortHigh   = "high"
+)
+
 // ReasoningConfig enables and tunes extended reasoning ("thinking") for models
 // that support it. OpenRouter returns the reasoning trace in the response
 // message's Reasoning field.

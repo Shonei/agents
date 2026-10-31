@@ -643,7 +643,6 @@ func TestRunTurnSurvivesCompactionFailure(t *testing.T) {
 	}
 
 	ai := NewAI(fa, audit.NewAudit(audit.NewNoopLogger()))
-	ai.SetQuiet(true)
 	ai.lastInputTokens = 1000 // over the budget, so compaction is attempted
 
 	history := []InputMessage{
@@ -866,7 +865,6 @@ func TestRunTurnStopsRetryingUnproductiveCompaction(t *testing.T) {
 	}
 
 	ai := NewAI(fa, audit.NewAudit(audit.NewNoopLogger()))
-	ai.SetQuiet(true)
 	ai.lastInputTokens = 1000
 
 	ai.RegisterTool(&noopTool{})

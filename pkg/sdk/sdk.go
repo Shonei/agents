@@ -9,9 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/charmbracelet/glamour"
-	"github.com/fatih/color"
-
 	"github.com/Shonei/agents/pkg/config"
 	"github.com/Shonei/agents/pkg/sdk/audit"
 	"github.com/Shonei/agents/pkg/utils"
@@ -26,10 +23,8 @@ type AI struct {
 	serverTools     []ServerSideTool
 	systemPrompt    string
 	audit           *audit.Audit
+	io              IO
 	lastInputTokens int
-	hideThinking    bool
-	hideGrounding   bool
-	quiet           bool
 	maxTurns        int
 
 	// rollingSummary is the compaction note currently occupying the head of
@@ -87,11 +82,16 @@ func NewAI(agent Agent, audit *audit.Audit) *AI {
 	return &AI{
 		agent:    agent,
 		audit:    audit,
+		io:       NewNoopIO(),
 		maxTurns: 120, // Default max turns to prevent infinite loops
 	}
 }
 
 func (a *AI) RegisterTool(tool AITool) {
+	if aware, ok := tool.(IOAwareTool); ok {
+		aware.SetIO(a.io)
+	}
+
 	a.tools = append(a.tools, tool)
 }
 
@@ -117,16 +117,25 @@ func (a *AI) ConfiguredToolNames() ([]string, []string) {
 	return tools, serverTools
 }
 
-func (a *AI) SetHideThinking(hide bool) {
-	a.hideThinking = hide
+// SetIO configures the IO implementation for this agent and propagates it
+// to any registered tools that implement IOAwareTool.
+func (a *AI) SetIO(io IO) {
+	if io == nil {
+		io = NewNoopIO()
+	}
+
+	a.io = io
+
+	for _, tool := range a.tools {
+		if aware, ok := tool.(IOAwareTool); ok {
+			aware.SetIO(a.io)
+		}
+	}
 }
 
-func (a *AI) SetHideGrounding(hide bool) {
-	a.hideGrounding = hide
-}
-
-func (a *AI) SetQuiet(quiet bool) {
-	a.quiet = quiet
+// IO returns the agent's currently configured IO implementation.
+func (a *AI) IO() IO {
+	return a.io
 }
 
 func (a *AI) SetMaxTurns(turns int) {
@@ -164,10 +173,10 @@ func (a *AI) Audit() *audit.Audit {
 }
 
 func (a *AI) Chat(message string) (string, error) {
-	fmt.Println("Chat started. Press Ctrl+C to exit.")
+	a.io.ChatStarted()
 
 	if message == "" {
-		input, err := utils.GatherUserContent()
+		input, err := a.io.ReadUserMessage()
 		if err != nil {
 			return "", err
 		}
@@ -196,7 +205,7 @@ func (a *AI) Chat(message string) (string, error) {
 
 		history = updatedHistory
 
-		nextMessage, err := utils.GatherUserContent()
+		nextMessage, err := a.io.ReadUserMessage()
 		if err != nil {
 			return "", err
 		}
@@ -308,7 +317,7 @@ func (a *AI) RunTurn(history []InputMessage) ([]InputMessage, error) {
 				// end the conversation. If the true window is exceeded the
 				// provider says so on the next call, with a better message than
 				// anything we could invent here.
-				warnf("compaction failed, continuing without it: %v", err)
+				a.io.Warn("compaction failed, continuing without it: %v", err)
 
 				compactionUnavailable = true
 			case compacted:
@@ -330,10 +339,7 @@ func (a *AI) RunTurn(history []InputMessage) ([]InputMessage, error) {
 		}
 
 		a.lastInputTokens = response.Usage.InputTokens
-
-		if !a.quiet {
-			fmt.Printf("Usage: %d input tokens, %d output tokens\n", response.Usage.InputTokens, response.Usage.OutputTokens)
-		}
+		a.io.Usage(response.Usage)
 
 		hasToolCalls := false
 
@@ -388,20 +394,10 @@ func (a *AI) RunTurn(history []InputMessage) ([]InputMessage, error) {
 			Content: assistantContent,
 		})
 
-		// Print non-tool-use blocks
+		// Output non-tool-use blocks
 		for _, block := range response.Content {
 			if block.Type == ContentTypeThinking {
-				if !a.hideThinking && !a.quiet {
-					color.New(color.FgHiBlue, color.Italic).Print("Thinking: ")
-					// Render markdown
-					out, err := glamour.Render(block.Text, "dark")
-					if err != nil {
-						// Fallback to plain text if rendering fails
-						fmt.Println(block.Text)
-					} else {
-						fmt.Print(out)
-					}
-				}
+				a.io.Thinking(block.Text)
 
 				continue
 			}
@@ -442,10 +438,7 @@ func (a *AI) RunTurn(history []InputMessage) ([]InputMessage, error) {
 					return nil, fmt.Errorf("failed to write image to file: %w", err)
 				}
 
-				if !a.quiet {
-					color.New(color.FgBlue, color.Bold).Print("CLI:\n")
-					fmt.Printf("\tImage saved to %s\n", fileName)
-				}
+				a.io.ImageSaved(fileName)
 
 				// Update the assistant content block with the file path
 				for i, c := range assistantContent {
@@ -458,26 +451,13 @@ func (a *AI) RunTurn(history []InputMessage) ([]InputMessage, error) {
 			}
 
 			if block.Type == ContentTypeText {
-				if !a.quiet {
-					color.New(color.FgBlue, color.Bold).Print("Assistant: ")
-
-					// Render markdown
-					out, err := glamour.Render(block.Text, "dark")
-					if err != nil {
-						// Fallback to plain text if rendering fails
-						fmt.Println(block.Text)
-					} else {
-						fmt.Print(out)
-					}
-				}
+				a.io.AssistantMessage(block.Text)
 
 				continue
 			}
 
 			if block.Type == ContentTypeGrounding && block.Grounding != nil {
-				if !a.hideGrounding {
-					printGroundingSummary(block.Grounding)
-				}
+				a.io.Grounding(block.Grounding)
 
 				continue
 			}
@@ -498,8 +478,12 @@ func (a *AI) RunTurn(history []InputMessage) ([]InputMessage, error) {
 			allToolResults = append(allToolResults, toolResults...)
 			if err != nil && toolErr == nil {
 				// Keep running the remaining tool_use blocks so earlier
-				// successes are not discarded when a later call hard-fails.
+				// successes are not discarded when a later call hard-fails,
+				// unless the user explicitly aborted execution.
 				toolErr = err
+				if errors.Is(err, ErrToolAborted) {
+					break
+				}
 			}
 		}
 
@@ -525,20 +509,16 @@ func (a *AI) processTools(toolCall ResponseContentBlock) ([]ContentBlock, error)
 			continue
 		}
 
-		if !a.quiet {
-			// print some generic information of the tool calls we make
-			color.New(color.FgCyan, color.Bold).Print("Tool Call: ")
-			color.Cyan("%s", tool.Name())
-			inputBytes, _ := json.Marshal(toolCall.Input)
-			color.Cyan("Tool Input:  %s\n", inputBytes[:min(len(inputBytes), 100)])
-		}
+		a.io.ToolCall(tool.Name(), toolCall.Input)
 
 		result, err := tool.Call(toolCall.Input)
 		if err != nil {
-			// All tool execution failures are soft: send an error tool_result
-			// so the model can recover instead of aborting the turn. Tools
-			// that truly need to stop the process (e.g. user abort) exit
-			// before returning here.
+			if errors.Is(err, ErrToolAborted) {
+				return nil, err
+			}
+
+			// All other tool execution failures are soft: send an error
+			// tool_result so the model can recover instead of aborting the turn.
 			errPayload := toolErrorPayload(err)
 			block := NewToolResultContentBlock(toolCall.ID, toolCall.Name, errPayload, true)
 			a.logToolResult(block)
@@ -601,54 +581,6 @@ func (a *AI) logToolResult(response ContentBlock) {
 			Response: response.Content,
 		},
 	})
-}
-
-// printGroundingSummary renders a short, human-readable digest of what the
-// provider-side tools did to produce the answer.
-func printGroundingSummary(g *GroundingMetadata) {
-	if g == nil {
-		return
-	}
-
-	hasContent := len(g.WebSearchQueries) > 0 || len(g.Sources) > 0 || len(g.RetrievedURLs) > 0
-	if !hasContent {
-		return
-	}
-
-	header := color.New(color.FgMagenta, color.Bold)
-	body := color.New(color.FgMagenta)
-
-	if len(g.Tools) > 0 {
-		header.Printf("Web tools (%s):\n", strings.Join(g.Tools, ", "))
-	} else {
-		header.Println("Web tools:")
-	}
-
-	if len(g.WebSearchQueries) > 0 {
-		body.Printf("  Search queries: %s\n", strings.Join(g.WebSearchQueries, ", "))
-	}
-
-	if len(g.Sources) > 0 {
-		body.Println("  Sources:")
-		for i, src := range g.Sources {
-			label := src.Title
-			if label == "" {
-				label = src.URI
-			}
-			body.Printf("    %d. %s (%s)\n", i+1, label, src.URI)
-		}
-	}
-
-	if len(g.RetrievedURLs) > 0 {
-		body.Println("  Retrieved URLs:")
-		for _, u := range g.RetrievedURLs {
-			if u.Status != "" {
-				body.Printf("    - %s [%s]\n", u.URL, u.Status)
-			} else {
-				body.Printf("    - %s\n", u.URL)
-			}
-		}
-	}
 }
 
 type functionCallAudit struct {

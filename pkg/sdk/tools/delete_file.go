@@ -6,16 +6,14 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/fatih/color"
-
 	"github.com/Shonei/agents/pkg/config"
 	"github.com/Shonei/agents/pkg/sdk"
-	"github.com/Shonei/agents/pkg/utils"
 )
 
 type DeleteFileTool struct {
 	requireConfirmation bool
 	allowedRoot         string
+	io                  sdk.IO
 }
 
 func (d *DeleteFileTool) Name() string {
@@ -27,6 +25,10 @@ func (d *DeleteFileTool) Description() string {
 }
 
 func (d *DeleteFileTool) Init(config map[string]string, _ *config.ConfigFactory) {
+	if d.io == nil {
+		d.io = sdk.NewNoopIO()
+	}
+
 	d.requireConfirmation = true
 	if val, ok := config["require_confirmation"]; ok && val == "false" {
 		d.requireConfirmation = false
@@ -34,6 +36,10 @@ func (d *DeleteFileTool) Init(config map[string]string, _ *config.ConfigFactory)
 	if val, ok := config["allowed_root"]; ok && val != "" {
 		d.allowedRoot = val
 	}
+}
+
+func (d *DeleteFileTool) SetIO(io sdk.IO) {
+	d.io = io
 }
 
 func (d *DeleteFileTool) InputSchema() map[string]interface{} {
@@ -106,27 +112,26 @@ func (d *DeleteFileTool) Call(input map[string]interface{}) (interface{}, error)
 		return "", err
 	}
 
-	if d.requireConfirmation {
-		color.New(color.FgYellow, color.Bold).Println("\nYou are about to delete the following file:")
-		color.Cyan("  %s", toolInput.FilePath)
+	answer, err := d.io.ConfirmTool(sdk.ToolConfirmation{
+		ToolName:      d.Name(),
+		Prompt:        "You are about to delete the following file:",
+		AutoPrompt:    "Deleting file (auto-confirmed):",
+		Details:       []sdk.ToolConfirmationDetail{{Value: toolInput.FilePath}},
+		AutoConfirmed: !d.requireConfirmation,
+	})
+	if err != nil {
+		return "", fmt.Errorf("failed to read user confirmation: %w", err)
+	}
 
-		answer, err := utils.AskUserConfirmation()
-		if err != nil {
-			return "", fmt.Errorf("failed to read user confirmation: %w", err)
-		}
-		switch answer {
-		case utils.ToolExecutionYes:
-			// continue
-		case utils.ToolExecutionSkip:
-			return "<exitcode>1</exitcode><output>Skipped by user</output>", nil
-		case utils.ToolExecutionAbort:
-			utils.NewExitError().WithMessage("tool execution aborted by user").Done()
-		case utils.ToolExecutionUnknown:
-			utils.NewExitError().WithMessage("unknown user choice").Done()
-		}
-	} else {
-		color.New(color.FgYellow, color.Bold).Println("\nDeleting file (auto-confirmed):")
-		color.Cyan("  %s", toolInput.FilePath)
+	switch answer {
+	case sdk.ToolExecutionYes:
+		// continue
+	case sdk.ToolExecutionSkip:
+		return "<exitcode>1</exitcode><output>Skipped by user</output>", nil
+	case sdk.ToolExecutionAbort:
+		return "", sdk.ErrToolAborted
+	case sdk.ToolExecutionUnknown:
+		return "", fmt.Errorf("%w: unknown user choice", sdk.ErrToolAborted)
 	}
 
 	if err := os.Remove(toolInput.FilePath); err != nil {

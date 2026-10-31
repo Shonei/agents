@@ -3,7 +3,10 @@ package tools
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -56,7 +59,22 @@ Available tools: ` + strings.Join(localToolNames(), ", "),
 
 // Run executes the tool with the parsed parameters.
 func (e *executeCommand) Run(cmd *cobra.Command, args []string) {
-	defer browser.Close()
+	cleanup := func() {
+		tools.CloseAllShellSessions()
+		browser.Close()
+	}
+	defer cleanup()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	go func() {
+		if _, ok := <-sigCh; ok {
+			cleanup()
+			os.Exit(130)
+		}
+	}()
 
 	e.configFactory.LoadConfig()
 
@@ -85,6 +103,7 @@ func (e *executeCommand) Run(cmd *cobra.Command, args []string) {
 
 	result, err := foundTool.Call(input)
 	if err != nil {
+		cleanup()
 		utils.NewExitError().WithMessage("tool execution failed").WithReason(err).Done()
 	}
 

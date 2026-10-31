@@ -2,6 +2,9 @@ package cmd
 
 import (
 	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -66,7 +69,22 @@ func (a *engage) createLogger() audit.Logger {
 }
 
 func (a *engage) Run(cmd *cobra.Command, args []string) {
-	defer browser.Close()
+	cleanup := func() {
+		tools.CloseAllShellSessions()
+		browser.Close()
+	}
+	defer cleanup()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	go func() {
+		if _, ok := <-sigCh; ok {
+			cleanup()
+			os.Exit(130)
+		}
+	}()
 
 	a.configFactory.LoadConfig()
 
@@ -86,6 +104,7 @@ func (a *engage) Run(cmd *cobra.Command, args []string) {
 
 	response, err := chatter.Chat(a.prompt)
 	if err != nil {
+		cleanup()
 		utils.NewExitError().WithMessage("failed to engage agent").WithReason(err).Done()
 	}
 

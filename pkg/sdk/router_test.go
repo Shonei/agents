@@ -5,7 +5,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/Shonei/agents/pkg/config"
 	"github.com/Shonei/agents/pkg/sdk/audit"
 )
 
@@ -266,4 +268,94 @@ func TestSynthesizeRouterPromptIsDeterministic(t *testing.T) {
 	assert.Equal(t, out1, out2, "ordering of routes map should not affect hash")
 	assert.Contains(t, out1, "router: dev")
 	assert.Contains(t, out1, "default_route: planner")
+}
+
+type stubServerTool struct {
+	name string
+}
+
+func (s *stubServerTool) Name() string { return s.name }
+func (s *stubServerTool) Kind() string { return s.name }
+func (s *stubServerTool) Init(map[string]string, *config.ConfigFactory) {
+}
+
+type capturingLogger struct {
+	events []audit.Event
+	users  []audit.User
+}
+
+func (c *capturingLogger) LogEvent(event audit.Event) {
+	c.events = append(c.events, event)
+}
+
+func (c *capturingLogger) LogUser(user audit.User) {
+	c.users = append(c.users, user)
+}
+
+func (c *capturingLogger) SessionID() string {
+	return "session-1"
+}
+
+func TestBuildRouterAuditRoutesAndHandoffAudit(t *testing.T) {
+	assistantAI, _ := newScriptedAI("assistant",
+		handoffResponse("coder", "User wants to edit a file.", true),
+	)
+	assistantAI.RegisterServerTool(&stubServerTool{name: "google_search"})
+	assistantAI.SetSystemPromptSilent("You are assistant.")
+
+	coderAI, _ := newScriptedAI("coder", textResponse("editing file"))
+	coderAI.RegisterTool(&stubTool{name: "bash"})
+	coderAI.RegisterServerTool(&stubServerTool{name: "url_context"})
+	coderAI.SetSystemPromptSilent("You are coder.")
+
+	meta := []RouteMeta{
+		{Agent: "assistant", When: "general questions"},
+		{Agent: "coder", When: "writing code"},
+	}
+	routes := map[string]*AI{
+		"assistant": assistantAI,
+		"coder":     coderAI,
+	}
+
+	logger := &capturingLogger{}
+	routerAudit := audit.NewAudit(logger)
+	router := NewRouterAI("dev", routes, meta, "assistant", routerAudit)
+
+	auditRoutes := BuildRouterAuditRoutes(meta, routes, "assistant")
+	require.Len(t, auditRoutes, 2)
+
+	assert.Equal(t, "assistant", auditRoutes[0].Agent)
+	assert.Equal(t, "general questions", auditRoutes[0].When)
+	assert.True(t, auditRoutes[0].Default)
+	assert.Contains(t, auditRoutes[0].SystemPrompt, "You are assistant.")
+	assert.Contains(t, auditRoutes[0].SystemPrompt, "## Multi-Agent Routing & Handoff")
+	assert.Equal(t, []string{"handoff"}, auditRoutes[0].Tools)
+	assert.Equal(t, []string{"google_search"}, auditRoutes[0].ServerTools)
+
+	assert.Equal(t, "coder", auditRoutes[1].Agent)
+	assert.Equal(t, "writing code", auditRoutes[1].When)
+	assert.False(t, auditRoutes[1].Default)
+	assert.Contains(t, auditRoutes[1].SystemPrompt, "You are coder.")
+	assert.Contains(t, auditRoutes[1].SystemPrompt, "## Multi-Agent Routing & Handoff")
+	assert.Equal(t, []string{"bash", "handoff"}, auditRoutes[1].Tools)
+	assert.Equal(t, []string{"url_context"}, auditRoutes[1].ServerTools)
+
+	require.NoError(t, router.handleTurn("edit main.go"))
+
+	var handoffEvt *handoffAudit
+	for _, evt := range logger.events {
+		if evt.Type == audit.HandoffEvent {
+			if h, ok := evt.Handoff.(handoffAudit); ok {
+				handoffEvt = &h
+			}
+		}
+	}
+	require.NotNil(t, handoffEvt)
+	assert.Equal(t, "assistant", handoffEvt.From)
+	assert.Equal(t, "coder", handoffEvt.To)
+	assert.True(t, handoffEvt.DropHistory)
+	assert.Equal(t, "User wants to edit a file.", handoffEvt.Summary)
+	assert.Equal(t, coderAI.SystemPrompt(), handoffEvt.SystemPrompt)
+	assert.Equal(t, []string{"bash", "handoff"}, handoffEvt.Tools)
+	assert.Equal(t, []string{"url_context"}, handoffEvt.ServerTools)
 }

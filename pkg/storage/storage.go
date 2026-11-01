@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 
 	"github.com/doug-martin/goqu/v9"
+
+	"github.com/Shonei/agents/pkg/sdk/audit"
 )
 
 const SearchVectorSize = 2048
@@ -58,7 +60,7 @@ func (s *Storage) Close() error {
 	return s.db.Close()
 }
 
-func (s *Storage) SaveSession(id string, hash string, prompt string, parentSessionID string, tools []string, serverTools []string) error {
+func (s *Storage) SaveSession(id string, hash string, prompt string, parentSessionID string, tools []string, serverTools []string, routes []audit.Route) error {
 	toolsJSON, err := json.Marshal(tools)
 	if err != nil {
 		return fmt.Errorf("failed to marshal audit session tools: %w", err)
@@ -67,6 +69,10 @@ func (s *Storage) SaveSession(id string, hash string, prompt string, parentSessi
 	if err != nil {
 		return fmt.Errorf("failed to marshal audit session server tools: %w", err)
 	}
+	routesJSON, err := json.Marshal(routes)
+	if err != nil {
+		return fmt.Errorf("failed to marshal audit session routes: %w", err)
+	}
 
 	record := goqu.Record{
 		"id":            id,
@@ -74,6 +80,7 @@ func (s *Storage) SaveSession(id string, hash string, prompt string, parentSessi
 		"system_prompt": prompt,
 		"tools":         string(toolsJSON),
 		"server_tools":  string(serverToolsJSON),
+		"routes":        string(routesJSON),
 	}
 	if parentSessionID != "" {
 		record["parent_session_id"] = parentSessionID

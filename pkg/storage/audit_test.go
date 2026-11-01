@@ -9,6 +9,8 @@ import (
 	_ "github.com/duckdb/duckdb-go/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/Shonei/agents/pkg/sdk/audit"
 )
 
 func TestAuditStorage(t *testing.T) {
@@ -22,8 +24,24 @@ func TestAuditStorage(t *testing.T) {
 		id := "session-1"
 		hash := "hash-1"
 		prompt := "system prompt"
+		routes := []audit.Route{
+			{
+				Agent:        "assistant",
+				When:         "general questions",
+				Default:      true,
+				SystemPrompt: "You are assistant",
+				Tools:        []string{"handoff"},
+				ServerTools:  []string{"google_search"},
+			},
+			{
+				Agent:        "coder",
+				When:         "coding tasks",
+				SystemPrompt: "You are coder",
+				Tools:        []string{"bash", "handoff"},
+			},
+		}
 
-		err := store.SaveSession(id, hash, prompt, "", []string{"browse_url"}, []string{"google_search", "url_context"})
+		err := store.SaveSession(id, hash, prompt, "", []string{"browse_url"}, []string{"google_search", "url_context"}, routes)
 		require.NoError(t, err)
 
 		// Verify session was saved
@@ -37,6 +55,7 @@ func TestAuditStorage(t *testing.T) {
 			SystemPrompt string `db:"system_prompt"`
 			Tools        string `db:"tools"`
 			ServerTools  string `db:"server_tools"`
+			Routes       string `db:"routes"`
 		}
 		var session Session
 		found, err := store.goquDB.From("audit_sessions").Where(goqu.Ex{"id": id}).ScanStruct(&session)
@@ -47,6 +66,17 @@ func TestAuditStorage(t *testing.T) {
 		assert.Equal(t, prompt, session.SystemPrompt)
 		assert.JSONEq(t, `["browse_url"]`, session.Tools)
 		assert.JSONEq(t, `["google_search","url_context"]`, session.ServerTools)
+
+		var savedRoutes []audit.Route
+		require.NoError(t, json.Unmarshal([]byte(session.Routes), &savedRoutes))
+		assert.Equal(t, routes, savedRoutes)
+
+		loaded, err := store.GetAuditSession(id)
+		require.NoError(t, err)
+		assert.True(t, loaded.Routes.Valid)
+		var loadedRoutes []audit.Route
+		require.NoError(t, json.Unmarshal([]byte(loaded.Routes.String), &loadedRoutes))
+		assert.Equal(t, routes, loadedRoutes)
 	})
 
 	t.Run("SaveEvent", func(t *testing.T) {

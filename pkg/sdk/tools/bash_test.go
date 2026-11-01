@@ -2,6 +2,7 @@ package tools
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -40,8 +41,21 @@ func newTestBashTool(t *testing.T) *BashTool {
 	return tool
 }
 
-func TestBashToolPersistsWorkingDirectoryAndEnv(t *testing.T) {
+func currentRealWorkDir(t *testing.T) string {
+	t.Helper()
+
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+
+	realWd, err := filepath.EvalSymlinks(wd)
+	require.NoError(t, err)
+
+	return realWd
+}
+
+func TestBashToolResetsWorkingDirectoryAndPersistsEnv(t *testing.T) {
 	tool := newTestBashTool(t)
+	wd := currentRealWorkDir(t)
 
 	tmpDir := t.TempDir()
 	realTmpDir, err := filepath.EvalSymlinks(tmpDir)
@@ -51,38 +65,96 @@ func TestBashToolPersistsWorkingDirectoryAndEnv(t *testing.T) {
 		"command": fmt.Sprintf("cd %q && export AGENTS_TEST_VAR='persistent_value'", realTmpDir),
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "<exitcode>0</exitcode><output></output>", res)
+	assert.Equal(t, fmt.Sprintf("<exitcode>0</exitcode><cwd>%s</cwd><output></output>", realTmpDir), res)
 
+	// Next invocation resets PWD to the anchored workspace root while preserving exported env vars.
 	res, err = tool.Call(map[string]interface{}{
 		"command": "pwd && printf '%s' \"$AGENTS_TEST_VAR\"",
 	})
 	require.NoError(t, err)
-	assert.Equal(t, fmt.Sprintf("<exitcode>0</exitcode><output>%s\npersistent_value</output>", realTmpDir), res)
+	assert.Equal(t, fmt.Sprintf("<exitcode>0</exitcode><cwd>%s</cwd><output>%s\npersistent_value</output>", wd, wd), res)
+
+	// Repeated relative cd commands from the workspace root both succeed.
+	for i := 0; i < 2; i++ {
+		res, err = tool.Call(map[string]interface{}{
+			"command": "cd testfiles && pwd",
+		})
+		require.NoError(t, err)
+		expectedSub := filepath.Join(wd, "testfiles")
+		assert.Equal(t, fmt.Sprintf("<exitcode>0</exitcode><cwd>%s</cwd><output>%s\n</output>", expectedSub, expectedSub), res)
+	}
+}
+
+func TestBashToolCwdParameter(t *testing.T) {
+	tool := newTestBashTool(t)
+	wd := currentRealWorkDir(t)
+
+	tmpDir := t.TempDir()
+	realTmpDir, err := filepath.EvalSymlinks(tmpDir)
+	require.NoError(t, err)
+
+	// 1. Switch to realTmpDir via absolute cwd parameter
+	res, err := tool.Call(map[string]interface{}{
+		"command": "printf '%s' \"$(basename \"$PWD\")\"",
+		"cwd":     realTmpDir,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, fmt.Sprintf("<exitcode>0</exitcode><cwd>%s</cwd><output>%s</output>", realTmpDir, filepath.Base(realTmpDir)), res)
+
+	// 2. Relative cwd parameter resolves from the anchored workspace root (not previous call's cwd)
+	expectedTestfiles := filepath.Join(wd, "testfiles")
+	res, err = tool.Call(map[string]interface{}{
+		"command": "pwd",
+		"cwd":     "testfiles",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, fmt.Sprintf("<exitcode>0</exitcode><cwd>%s</cwd><output>%s\n</output>", expectedTestfiles, expectedTestfiles), res)
+
+	// 3. Subsequent call without cwd resets to the anchored workspace root
+	res, err = tool.Call(map[string]interface{}{
+		"command": "pwd",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, fmt.Sprintf("<exitcode>0</exitcode><cwd>%s</cwd><output>%s\n</output>", wd, wd), res)
+
+	// 4. Non-existent cwd returns non-zero exit code without running command and stays at anchored workspace root
+	res, err = tool.Call(map[string]interface{}{
+		"command": "echo should_not_execute",
+		"cwd":     filepath.Join(realTmpDir, "does_not_exist"),
+	})
+	require.NoError(t, err)
+	resStr, ok := res.(string)
+	require.True(t, ok)
+	assert.False(t, strings.HasPrefix(resStr, "<exitcode>0</exitcode>"), "expected non-zero exit code for invalid cwd, got: %s", resStr)
+	assert.Contains(t, resStr, fmt.Sprintf("<cwd>%s</cwd>", wd))
+	assert.NotContains(t, resStr, "should_not_execute")
 }
 
 func TestBashToolPreservesExactOutputAndExitCodes(t *testing.T) {
 	tool := newTestBashTool(t)
+	wd := currentRealWorkDir(t)
 
 	// 1. Empty output
 	res, err := tool.Call(map[string]interface{}{"command": "true"})
 	require.NoError(t, err)
-	assert.Equal(t, "<exitcode>0</exitcode><output></output>", res)
+	assert.Equal(t, fmt.Sprintf("<exitcode>0</exitcode><cwd>%s</cwd><output></output>", wd), res)
 
 	// 2. Output without trailing newline
 	res, err = tool.Call(map[string]interface{}{"command": "printf 'no_newline'"})
 	require.NoError(t, err)
-	assert.Equal(t, "<exitcode>0</exitcode><output>no_newline</output>", res)
+	assert.Equal(t, fmt.Sprintf("<exitcode>0</exitcode><cwd>%s</cwd><output>no_newline</output>", wd), res)
 
 	// 3. Multiline output with single quotes and non-zero exit code
 	res, err = tool.Call(map[string]interface{}{
 		"command": "echo 'line 1'; echo \"it's line 2\"; (exit 42)",
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "<exitcode>42</exitcode><output>line 1\nit's line 2\n</output>", res)
+	assert.Equal(t, fmt.Sprintf("<exitcode>42</exitcode><cwd>%s</cwd><output>line 1\nit's line 2\n</output>", wd), res)
 }
 
 func TestBashToolRecoversFromSyntaxErrorWithoutLosingState(t *testing.T) {
 	tool := newTestBashTool(t)
+	wd := currentRealWorkDir(t)
 
 	_, err := tool.Call(map[string]interface{}{
 		"command": "export SYNTAX_SURVIVOR=alive",
@@ -104,11 +176,12 @@ func TestBashToolRecoversFromSyntaxErrorWithoutLosingState(t *testing.T) {
 		"command": "printf '%s' \"$SYNTAX_SURVIVOR\"",
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "<exitcode>0</exitcode><output>alive</output>", res)
+	assert.Equal(t, fmt.Sprintf("<exitcode>0</exitcode><cwd>%s</cwd><output>alive</output>", wd), res)
 }
 
 func TestBashToolBackgroundProcessDoesNotHangAndIsKilledOnClose(t *testing.T) {
 	tool := newTestBashTool(t)
+	wd := currentRealWorkDir(t)
 
 	// Start a background process without closing stdout/stderr
 	doneCh := make(chan struct{})
@@ -133,9 +206,10 @@ func TestBashToolBackgroundProcessDoesNotHangAndIsKilledOnClose(t *testing.T) {
 	require.NoError(t, err)
 	resStr, ok := res.(string)
 	require.True(t, ok)
-	require.True(t, strings.HasPrefix(resStr, "<exitcode>0</exitcode><output>"), "unexpected result: %s", resStr)
+	expectedPrefix := fmt.Sprintf("<exitcode>0</exitcode><cwd>%s</cwd><output>", wd)
+	require.True(t, strings.HasPrefix(resStr, expectedPrefix), "unexpected result: %s", resStr)
 
-	pidStr := strings.TrimSuffix(strings.TrimPrefix(resStr, "<exitcode>0</exitcode><output>"), "</output>")
+	pidStr := strings.TrimSuffix(strings.TrimPrefix(resStr, expectedPrefix), "</output>")
 	pidStr = strings.TrimSpace(pidStr)
 	bgPid, err := strconv.Atoi(pidStr)
 	require.NoError(t, err, "expected background PID in output, got %q", pidStr)
@@ -155,19 +229,20 @@ func TestBashToolBackgroundProcessDoesNotHangAndIsKilledOnClose(t *testing.T) {
 
 func TestBashToolRespawnsAfterExplicitExit(t *testing.T) {
 	tool := newTestBashTool(t)
+	wd := currentRealWorkDir(t)
 
 	res, err := tool.Call(map[string]interface{}{
 		"command": "echo 'goodbye'; exit 7",
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "<exitcode>7</exitcode><output>goodbye\n</output>", res)
+	assert.Equal(t, fmt.Sprintf("<exitcode>7</exitcode><cwd>%s</cwd><output>goodbye\n</output>", wd), res)
 
 	// Next call should transparently start a fresh shell session
 	res, err = tool.Call(map[string]interface{}{
 		"command": "echo 'reborn'",
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "<exitcode>0</exitcode><output>reborn\n</output>", res)
+	assert.Equal(t, fmt.Sprintf("<exitcode>0</exitcode><cwd>%s</cwd><output>reborn\n</output>", wd), res)
 }
 
 func TestBashToolConfirmationChoices(t *testing.T) {
@@ -197,4 +272,38 @@ func TestBashToolConfirmationChoices(t *testing.T) {
 
 	_, err = tool.Call(map[string]interface{}{"command": "echo should_abort"})
 	require.ErrorIs(t, err, sdk.ErrToolAborted)
+}
+
+func TestBashToolTruncatesLargeOutputHeadAndTail(t *testing.T) {
+	tool := &BashTool{}
+	tool.Init(map[string]string{
+		"require_confirmation": "false",
+		"max_output_bytes":     "100",
+	}, nil)
+	t.Cleanup(func() {
+		_ = tool.Close()
+	})
+
+	wd := currentRealWorkDir(t)
+
+	res, err := tool.Call(map[string]interface{}{
+		"command": "printf 'HEAD_MARKER_'; printf 'x%.0s' $(seq 1 200); printf '_TAIL_MARKER\n'",
+	})
+	require.NoError(t, err)
+
+	resStr, ok := res.(string)
+	require.True(t, ok)
+	assert.True(t, strings.HasPrefix(resStr, fmt.Sprintf("<exitcode>0</exitcode><cwd>%s</cwd><output>HEAD_MARKER_", wd)), "expected head marker preserved, got: %s", resStr)
+	assert.True(t, strings.HasSuffix(resStr, "_TAIL_MARKER\n</output>"), "expected tail marker preserved, got: %s", resStr)
+	assert.Contains(t, resStr, "... [output truncated: 125 bytes (0 lines) omitted out of 225 total bytes;")
+}
+
+func TestTruncateBashOutputUTF8Boundaries(t *testing.T) {
+	// Each '世' is 3 bytes in UTF-8; 20 runes = 60 bytes.
+	input := strings.Repeat("世", 20)
+	// maxBytes = 10 -> headBudget = 5 (rounds down to 3 bytes = 1 rune), tailBudget = 5 (rounds down to 3 bytes = 1 rune).
+	out := truncateBashOutput(input, 10)
+
+	assert.True(t, strings.HasPrefix(out, "世\n... [output truncated: 54 bytes (0 lines) omitted out of 60 total bytes;"))
+	assert.True(t, strings.HasSuffix(out, "...\n世"))
 }

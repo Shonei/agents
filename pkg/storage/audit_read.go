@@ -16,6 +16,7 @@ type AuditSession struct {
 	SystemPrompt    string         `db:"system_prompt"`
 	Tools           sql.NullString `db:"tools"`
 	ServerTools     sql.NullString `db:"server_tools"`
+	Routes          sql.NullString `db:"routes"`
 	ParentSessionID sql.NullString `db:"parent_session_id"`
 	CreatedAt       time.Time      `db:"created_at"`
 }
@@ -87,7 +88,7 @@ func (s *Storage) GetAuditSession(id string) (*AuditSession, error) {
 
 	var rows []AuditSession
 
-	query := `SELECT id, session_hash, system_prompt, tools, server_tools, parent_session_id, created_at
+	query := `SELECT id, session_hash, system_prompt, tools, server_tools, routes, parent_session_id, created_at
 	          FROM audit_sessions
 	          WHERE id = ? OR starts_with(id, ?) OR ends_with(id, ?)
 	          ORDER BY created_at DESC`

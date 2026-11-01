@@ -35,7 +35,7 @@ type Logger interface {
 }
 
 type AuditStore interface {
-	SaveSession(id string, hash string, prompt string, parentSessionID string, tools []string, serverTools []string) error
+	SaveSession(id string, hash string, prompt string, parentSessionID string, tools []string, serverTools []string, routes []Route) error
 	SaveEvent(id string, sessionID string, eventType string, content string, payload []byte) error
 }
 
@@ -56,12 +56,22 @@ type Event struct {
 	Todo             any    `json:"todo,omitempty"`
 }
 
+type Route struct {
+	Agent        string   `json:"agent"`
+	When         string   `json:"when,omitempty"`
+	Default      bool     `json:"default,omitempty"`
+	SystemPrompt string   `json:"system_prompt"`
+	Tools        []string `json:"tools,omitempty"`
+	ServerTools  []string `json:"server_tools,omitempty"`
+}
+
 type User struct {
 	ID              string   `json:"id"`
 	SystemPrompt    string   `json:"system_prompt"`
 	ParentSessionID string   `json:"parent_session_id,omitempty"`
 	Tools           []string `json:"tools,omitempty"`
 	ServerTools     []string `json:"server_tools,omitempty"`
+	Routes          []Route  `json:"routes,omitempty"`
 }
 
 type AuditConfig struct {
@@ -85,11 +95,16 @@ func (a *Audit) SessionID() string {
 }
 
 func (a *Audit) User(p string, parentSessionID string, tools []string, serverTools []string) {
+	a.UserWithRoutes(p, parentSessionID, tools, serverTools, nil)
+}
+
+func (a *Audit) UserWithRoutes(p string, parentSessionID string, tools []string, serverTools []string, routes []Route) {
 	user := User{
 		SystemPrompt:    p,
 		ParentSessionID: parentSessionID,
 		Tools:           tools,
 		ServerTools:     serverTools,
+		Routes:          routes,
 	}
 
 	idHash := sha256.New()
@@ -236,5 +251,5 @@ func (d *dbLogger) LogUser(user User) {
 	salt := time.Now().UnixNano()
 	d.sessionID = fmt.Sprintf("%s_%d", user.ID, salt)
 
-	_ = d.store.SaveSession(d.sessionID, user.ID, user.SystemPrompt, user.ParentSessionID, user.Tools, user.ServerTools)
+	_ = d.store.SaveSession(d.sessionID, user.ID, user.SystemPrompt, user.ParentSessionID, user.Tools, user.ServerTools, user.Routes)
 }

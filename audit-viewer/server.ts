@@ -87,6 +87,19 @@ const parseStringArray = (value: any): string[] => {
   }
 };
 
+const parseRoutes = (value: any): any[] => {
+  if (!value) return [];
+  if (Array.isArray(value)) return value;
+  if (typeof value !== "string") return [];
+
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
 // Serve static files and API
 const server = Bun.serve({
   port: PORT,
@@ -219,6 +232,7 @@ const server = Bun.serve({
             system_prompt: session.system_prompt,
             tools: parseStringArray(session.tools),
             server_tools: parseStringArray(session.server_tools),
+            routes: parseRoutes(session.routes),
           });
 
           // Map events

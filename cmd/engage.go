@@ -240,7 +240,19 @@ func (a *engage) buildRouter(name string, agent config.Agent, auditLogger audit.
 		routerAudit,
 	)
 
-	routerAudit.User(sdk.SynthesizeRouterPrompt(name, meta, routes, agent.DefaultRoute), "", nil, nil)
+	var defaultTools, defaultServerTools []string
+	if defaultSub, ok := routes[agent.DefaultRoute]; ok {
+		defaultTools, defaultServerTools = defaultSub.ConfiguredToolNames()
+	}
+
+	auditRoutes := sdk.BuildRouterAuditRoutes(meta, routes, agent.DefaultRoute)
+	routerAudit.UserWithRoutes(
+		sdk.SynthesizeRouterPrompt(name, meta, routes, agent.DefaultRoute),
+		"",
+		defaultTools,
+		defaultServerTools,
+		auditRoutes,
+	)
 
 	router.SetIO(sdk.NewStdIO(sdk.StdIOOptions{
 		HideThinking:  a.configFactory.Config.HideThinking,

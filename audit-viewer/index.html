@@ -456,6 +456,115 @@
       margin: 0 4px;
     }
 
+    .handoff-history-badge {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      margin-left: auto;
+      font-weight: 600;
+    }
+
+    .handoff-history-badge.cleared {
+      background: rgba(231, 196, 110, 0.16);
+      color: #e7c46e;
+      border: 1px solid rgba(231, 196, 110, 0.35);
+    }
+
+    .handoff-history-badge.preserved {
+      background: rgba(110, 231, 160, 0.14);
+      color: #6ee7a0;
+      border: 1px solid rgba(110, 231, 160, 0.32);
+    }
+
+    .router-badge {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(166, 122, 201, 0.18);
+      color: #d4b2f0;
+      border: 1px solid rgba(166, 122, 201, 0.38);
+      font-weight: 600;
+    }
+
+    .route-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 14px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+    }
+
+    .route-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 6px;
+      color: #c8c8c8;
+      font-size: 12px;
+      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+
+    .route-tab:hover {
+      background: rgba(255, 255, 255, 0.1);
+      border-color: rgba(255, 255, 255, 0.25);
+      color: #fff;
+    }
+
+    .route-tab.active {
+      background: rgba(166, 122, 201, 0.25);
+      border-color: #a67ac9;
+      color: #fff;
+    }
+
+    .route-tab.manifest-tab {
+      margin-left: auto;
+      font-family: inherit;
+      font-weight: 500;
+      opacity: 0.85;
+    }
+
+    .route-default-badge {
+      font-size: 9px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(110, 231, 160, 0.18);
+      color: #6ee7a0;
+      border: 1px solid rgba(110, 231, 160, 0.35);
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    }
+
+    .route-when {
+      padding: 8px 12px;
+      margin-bottom: 12px;
+      background: rgba(255, 255, 255, 0.04);
+      border-left: 3px solid #a67ac9;
+      border-radius: 4px;
+      font-size: 13px;
+      color: #d4d4d4;
+    }
+
+    .route-when-label {
+      font-weight: 600;
+      text-transform: uppercase;
+      font-size: 11px;
+      letter-spacing: 0.4px;
+      color: #c49ee3;
+      margin-right: 6px;
+    }
+
     .handoff-section {
       margin-top: 12px;
     }

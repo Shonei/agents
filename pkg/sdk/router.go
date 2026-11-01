@@ -269,6 +269,28 @@ func shortHash(s string) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
+// BuildRouterAuditRoutes captures the full rendered system prompt and
+// configured tools for every route in the order declared in meta so the
+// audit log can display each sub-agent's exact configuration.
+func BuildRouterAuditRoutes(meta []RouteMeta, routes map[string]*AI, defaultRoute string) []audit.Route {
+	out := make([]audit.Route, 0, len(meta))
+	for _, m := range meta {
+		r := audit.Route{
+			Agent:   m.Agent,
+			When:    m.When,
+			Default: m.Agent == defaultRoute,
+		}
+		if sub, ok := routes[m.Agent]; ok {
+			r.SystemPrompt = sub.SystemPrompt()
+			r.Tools, r.ServerTools = sub.ConfiguredToolNames()
+		}
+
+		out = append(out, r)
+	}
+
+	return out
+}
+
 // Chat owns the user-input loop and drives the routing/handoff state
 // machine. Mirrors (*AI).Chat for symmetry with the non-router path.
 func (r *RouterAI) Chat(initial string) (string, error) {
@@ -374,6 +396,8 @@ func (r *RouterAI) applyHandoff(req HandoffRequest) error {
 
 	r.io.RouteHandoff(req.From, req.To, req.DropHistory)
 
+	tools, serverTools := next.ConfiguredToolNames()
+
 	r.audit.LogEvent(audit.Event{
 		Type: audit.HandoffEvent,
 		Handoff: handoffAudit{
@@ -382,6 +406,8 @@ func (r *RouterAI) applyHandoff(req HandoffRequest) error {
 			Summary:      req.Briefing,
 			DropHistory:  req.DropHistory,
 			SystemPrompt: next.SystemPrompt(),
+			Tools:        tools,
+			ServerTools:  serverTools,
 		},
 	})
 

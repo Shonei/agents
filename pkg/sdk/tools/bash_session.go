@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,6 +64,8 @@ func newShellSession(shellOverride string) *shellSession {
 	cwd, err := os.Getwd()
 	if err != nil {
 		cwd = "."
+	} else if realCwd, err := filepath.EvalSymlinks(cwd); err == nil {
+		cwd = realCwd
 	}
 
 	return &shellSession{
@@ -96,11 +99,23 @@ func (s *shellSession) startLocked() error {
 	s.shellPath = resolveUserShell(s.shellOverride)
 
 	cwd := s.cwd
-	if cwd == "" {
-		if wd, err := os.Getwd(); err == nil {
-			cwd = wd
+	if cwd != "" {
+		if info, err := os.Stat(cwd); err != nil || !info.IsDir() {
+			cwd = ""
 		}
 	}
+
+	if cwd == "" {
+		if wd, err := os.Getwd(); err == nil {
+			if realWd, err := filepath.EvalSymlinks(wd); err == nil {
+				cwd = realWd
+			} else {
+				cwd = wd
+			}
+		}
+	}
+
+	s.cwd = cwd
 
 	cmd := exec.Command(s.shellPath, "-l") // #nosec G204
 	cmd.Dir = cwd
@@ -236,40 +251,54 @@ func (s *shellSession) drainPendingLinesLocked() bool {
 	}
 }
 
-func (s *shellSession) run(command string) (int, string, error) {
+func (s *shellSession) run(command, cwd string) (int, string, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if !s.started {
 		if err := s.startLocked(); err != nil {
-			return 1, "", err
+			return 1, "", "", err
 		}
 	} else if !s.drainPendingLinesLocked() {
 		_ = s.cleanupDeadLocked()
 		if err := s.startLocked(); err != nil {
-			return 1, "", err
+			return 1, "", "", err
 		}
 	}
 
 	token := utils.RandomString(8)
 	sentinelPrefix := fmt.Sprintf("__AGENTS_DONE_%s_", token)
 	escaped := strings.ReplaceAll(command, "'", `'\''`)
+	escapedRootCwd := strings.ReplaceAll(s.cwd, "'", `'\''`)
 
-	payload := fmt.Sprintf(
-		"eval '%s'\n__agents_ec=$?\nprintf \"\\n%s%%d__\\n\" \"$__agents_ec\"\n",
-		escaped,
-		sentinelPrefix,
-	)
+	var payload string
+	if cwd != "" {
+		escapedCwd := strings.ReplaceAll(cwd, "'", `'\''`)
+		payload = fmt.Sprintf(
+			"cd -- '%s' || true\nif cd -- '%s'; then\n  eval '%s'\n  __agents_ec=$?\nelse\n  __agents_ec=$?\nfi\nprintf \"\\n%s%%d___CWD___%%s__\\n\" \"$__agents_ec\" \"$PWD\"\n",
+			escapedRootCwd,
+			escapedCwd,
+			escaped,
+			sentinelPrefix,
+		)
+	} else {
+		payload = fmt.Sprintf(
+			"cd -- '%s' || true\neval '%s'\n__agents_ec=$?\nprintf \"\\n%s%%d___CWD___%%s__\\n\" \"$__agents_ec\" \"$PWD\"\n",
+			escapedRootCwd,
+			escaped,
+			sentinelPrefix,
+		)
+	}
 
 	if _, err := io.WriteString(s.stdin, payload); err != nil {
 		// Shell may have died right before the write; respawn once and retry.
 		_ = s.cleanupDeadLocked()
 		if startErr := s.startLocked(); startErr != nil {
-			return 1, "", startErr
+			return 1, "", "", startErr
 		}
 
 		if _, retryErr := io.WriteString(s.stdin, payload); retryErr != nil {
-			return 1, "", fmt.Errorf("failed to send command to shell: %w", retryErr)
+			return 1, "", "", fmt.Errorf("failed to send command to shell: %w", retryErr)
 		}
 	}
 
@@ -280,33 +309,42 @@ func (s *shellSession) run(command string) (int, string, error) {
 		if !ok || item.err != nil {
 			exitCode := s.cleanupDeadLocked()
 
-			return exitCode, output.String(), nil
+			return exitCode, s.cwd, output.String(), nil
 		}
 
-		if exitCode, matched := parseSentinelLine(item.line, sentinelPrefix); matched {
+		if exitCode, resolvedCwd, matched := parseSentinelLine(item.line, sentinelPrefix); matched {
+			if resolvedCwd == "" {
+				resolvedCwd = s.cwd
+			}
+
 			outStr := output.String()
 			outStr = strings.TrimSuffix(outStr, "\n")
 
-			return exitCode, outStr, nil
+			return exitCode, resolvedCwd, outStr, nil
 		}
 
 		output.WriteString(item.line)
 	}
 }
 
-func parseSentinelLine(line, sentinelPrefix string) (int, bool) {
+func parseSentinelLine(line, sentinelPrefix string) (int, string, bool) {
 	trimmed := strings.TrimRight(line, "\r\n")
 	if !strings.HasPrefix(trimmed, sentinelPrefix) || !strings.HasSuffix(trimmed, "__") {
-		return 0, false
+		return 0, "", false
 	}
 
-	codeStr := strings.TrimSuffix(strings.TrimPrefix(trimmed, sentinelPrefix), "__")
-	code, err := strconv.Atoi(codeStr)
+	rest := strings.TrimSuffix(strings.TrimPrefix(trimmed, sentinelPrefix), "__")
+	parts := strings.SplitN(rest, "___CWD___", 2)
+	if len(parts) != 2 {
+		return 0, "", false
+	}
+
+	code, err := strconv.Atoi(parts[0])
 	if err != nil {
-		return 0, false
+		return 0, "", false
 	}
 
-	return code, true
+	return code, parts[1], true
 }
 
 func (s *shellSession) cleanupDeadLocked() int {

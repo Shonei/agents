@@ -13,6 +13,15 @@ interface AuditFile {
   groundingCount?: number;
 }
 
+interface AuditRoute {
+  agent: string;
+  when?: string;
+  default?: boolean;
+  system_prompt: string;
+  tools?: string[];
+  server_tools?: string[];
+}
+
 interface AuditMessage {
   id?: string;
   type: string;
@@ -20,6 +29,7 @@ interface AuditMessage {
   system_prompt?: string;
   tools?: string[];
   server_tools?: string[];
+  routes?: AuditRoute[];
   function_call?: {
     name: string;
     input: any;
@@ -38,7 +48,10 @@ interface AuditMessage {
     from: string;
     to: string;
     summary: string;
+    drop_history?: boolean;
     system_prompt?: string;
+    tools?: string[];
+    server_tools?: string[];
   };
   grounding?: GroundingMetadata;
   plan?: {
@@ -246,56 +259,149 @@ function AuditContent({ messages }: { messages: AuditMessage[] }) {
   );
 }
 
+function ConfiguredToolsSection({
+  localTools = [],
+  serverTools = [],
+}: {
+  localTools?: string[];
+  serverTools?: string[];
+}) {
+  if (localTools.length === 0 && serverTools.length === 0) {
+    return null;
+  }
+
+  return (
+    <div className="configured-tools">
+      {serverTools.length > 0 && (
+        <div className="configured-tool-row">
+          <span className="configured-tool-label">Provider tools</span>
+          <div className="grounding-tool-badges">
+            {serverTools.map((t) => (
+              <span key={t} className={`grounding-tool-badge tool-${t}`}>
+                {t}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+      {localTools.length > 0 && (
+        <div className="configured-tool-row">
+          <span className="configured-tool-label">Local tools</span>
+          <div className="grounding-tool-badges">
+            {localTools.map((t) => (
+              <span key={t} className="grounding-tool-badge tool-local">
+                {t}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SystemInitBlock({ message }: { message: AuditMessage }) {
+  const routes = message.routes ?? [];
+  const defaultRouteName =
+    routes.find((r) => r.default)?.agent || routes[0]?.agent || "";
+  const [selectedTab, setSelectedTab] = useState<string>(defaultRouteName);
+
+  useEffect(() => {
+    const nextDefault =
+      routes.find((r) => r.default)?.agent || routes[0]?.agent || "";
+    setSelectedTab(nextDefault);
+  }, [message.id, routes.length]);
+
+  const activeRoute = routes.find((r) => r.agent === selectedTab);
+
+  return (
+    <div className="message-block system">
+      <div className="message-type">
+        <span>System Initialization</span>
+        {routes.length > 0 && (
+          <span className="router-badge">
+            Router ({routes.length} routes)
+          </span>
+        )}
+      </div>
+      <div className="message-content">
+        <div style={{ marginBottom: "12px", opacity: 0.7 }}>
+          <strong>Session ID:</strong> <code>{message.id}</code>
+        </div>
+
+        {routes.length > 0 ? (
+          <div>
+            <div className="route-tabs">
+              {routes.map((r) => (
+                <button
+                  key={r.agent}
+                  className={`route-tab ${selectedTab === r.agent ? "active" : ""}`}
+                  onClick={() => setSelectedTab(r.agent)}
+                >
+                  <span>{r.agent}</span>
+                  {r.default && (
+                    <span className="route-default-badge">default</span>
+                  )}
+                </button>
+              ))}
+              {message.system_prompt && (
+                <button
+                  className={`route-tab manifest-tab ${selectedTab === "__manifest__" ? "active" : ""}`}
+                  onClick={() => setSelectedTab("__manifest__")}
+                >
+                  Router Manifest
+                </button>
+              )}
+            </div>
+
+            {selectedTab === "__manifest__" ? (
+              <div className="markdown">
+                <pre className="code-block">
+                  <code>{message.system_prompt || ""}</code>
+                </pre>
+              </div>
+            ) : activeRoute ? (
+              <div className="route-panel">
+                {activeRoute.when && (
+                  <div className="route-when">
+                    <span className="route-when-label">When:</span>{" "}
+                    <span>{activeRoute.when}</span>
+                  </div>
+                )}
+                <ConfiguredToolsSection
+                  localTools={activeRoute.tools}
+                  serverTools={activeRoute.server_tools}
+                />
+                <div className="markdown">
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                    {activeRoute.system_prompt || "_No system prompt configured_"}
+                  </ReactMarkdown>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <>
+            <ConfiguredToolsSection
+              localTools={message.tools}
+              serverTools={message.server_tools}
+            />
+            <div className="markdown">
+              <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                {message.system_prompt || ""}
+              </ReactMarkdown>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function MessageBlock({ message, index }: { message: AuditMessage; index: number }) {
   // First message contains system prompt and ID
   if (index === 0 && message.id) {
-    const localTools = message.tools ?? [];
-    const serverTools = message.server_tools ?? [];
-    const hasConfiguredTools = localTools.length > 0 || serverTools.length > 0;
-
-    return (
-      <div className="message-block system">
-        <div className="message-type">System Initialization</div>
-        <div className="message-content">
-          <div style={{ marginBottom: "12px", opacity: 0.7 }}>
-            <strong>Session ID:</strong> <code>{message.id}</code>
-          </div>
-          {hasConfiguredTools && (
-            <div className="configured-tools">
-              {serverTools.length > 0 && (
-                <div className="configured-tool-row">
-                  <span className="configured-tool-label">Provider tools</span>
-                  <div className="grounding-tool-badges">
-                    {serverTools.map((t) => (
-                      <span key={t} className={`grounding-tool-badge tool-${t}`}>
-                        {t}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
-              {localTools.length > 0 && (
-                <div className="configured-tool-row">
-                  <span className="configured-tool-label">Local tools</span>
-                  <div className="grounding-tool-badges">
-                    {localTools.map((t) => (
-                      <span key={t} className="grounding-tool-badge tool-local">
-                        {t}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-          <div className="markdown">
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>
-              {message.system_prompt || ""}
-            </ReactMarkdown>
-          </div>
-        </div>
-      </div>
-    );
+    return <SystemInitBlock message={message} />;
   }
 
   // User messages (initial or subsequent)
@@ -548,12 +654,7 @@ function RouteSelectionBlock({
 function HandoffBlock({
   handoff,
 }: {
-  handoff: {
-    from: string;
-    to: string;
-    summary: string;
-    system_prompt?: string;
-  };
+  handoff: NonNullable<AuditMessage["handoff"]>;
 }) {
   const [promptCollapsed, setPromptCollapsed] = useState(true);
   const [summaryCollapsed, setSummaryCollapsed] = useState(false);
@@ -567,8 +668,25 @@ function HandoffBlock({
           <span className="handoff-arrow">→</span>{" "}
           <strong>{handoff.to}</strong>
         </span>
+        {handoff.drop_history !== undefined && (
+          <span
+            className={`handoff-history-badge ${handoff.drop_history ? "cleared" : "preserved"}`}
+            title={
+              handoff.drop_history
+                ? "Prior conversation history was cleared before starting the incoming agent"
+                : "Full prior conversation history was preserved for the incoming agent"
+            }
+          >
+            {handoff.drop_history ? "History cleared" : "History preserved"}
+          </span>
+        )}
       </div>
       <div className="message-content">
+        <ConfiguredToolsSection
+          localTools={handoff.tools}
+          serverTools={handoff.server_tools}
+        />
+
         {handoff.system_prompt && (
           <div className="handoff-section">
             <div className="handoff-section-header">

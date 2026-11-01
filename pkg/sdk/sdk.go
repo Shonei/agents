@@ -603,9 +603,11 @@ type functionResponseAudit struct {
 }
 
 type handoffAudit struct {
-	From         string `json:"from"`
-	To           string `json:"to"`
-	Summary      string `json:"summary"`
-	DropHistory  bool   `json:"drop_history"`
-	SystemPrompt string `json:"system_prompt,omitempty"`
+	From         string   `json:"from"`
+	To           string   `json:"to"`
+	Summary      string   `json:"summary"`
+	DropHistory  bool     `json:"drop_history"`
+	SystemPrompt string   `json:"system_prompt,omitempty"`
+	Tools        []string `json:"tools,omitempty"`
+	ServerTools  []string `json:"server_tools,omitempty"`
 }

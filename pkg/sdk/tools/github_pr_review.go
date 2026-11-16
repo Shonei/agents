@@ -19,7 +19,7 @@ func (t *GithubPRReviewTool) Name() string {
 }
 
 func (t *GithubPRReviewTool) Description() string {
-	return "Submits a formal PR review. Supports adding line-specific comments on the diff and providing a general summary."
+	return "Submits one formal PR review: a summary body plus optional inline comments on a specific path and line. `event` is REQUEST_CHANGES (blocking issues), COMMENT (non-blocking feedback) or APPROVE. Submit once per review, not once per comment."
 }
 
 func (t *GithubPRReviewTool) Init(_ map[string]string, c *config.ConfigFactory) {

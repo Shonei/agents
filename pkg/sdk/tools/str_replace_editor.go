@@ -22,7 +22,7 @@ type StrReplaceEditorTool struct{}
 func (t *StrReplaceEditorTool) Name() string { return "str_replace_editor" }
 
 func (t *StrReplaceEditorTool) Description() string {
-	return "Safely edits existing files using precise string replacement or insertion by line number. Never creates files and enforces <=150-line edits. Use view to inspect files before editing."
+	return "Safely edits existing files using precise string replacement or insertion by line number. Never creates files (use write_to_file for new files). Edits over 150 lines are rejected; split them. Use view to inspect files before editing."
 }
 
 func (t *StrReplaceEditorTool) Init(config map[string]string, _ *config.ConfigFactory) {

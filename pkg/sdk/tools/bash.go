@@ -21,7 +21,7 @@ func (b *BashTool) Name() string {
 }
 
 func (b *BashTool) Description() string {
-	return "Given an input command, executes it and return the output and the exit code wrapped in XML tags. The user will be prompted to confirm the execution and he can choose to skip it."
+	return "Given an input command, executes it and return the output and the exit code wrapped in XML tags. The user is prompted to confirm and may skip the command; a skipped command returns exit code 1 with the output \"Skipped by user\"."
 }
 
 func (b *BashTool) Init(config map[string]string, _ *config.ConfigFactory) {

@@ -247,3 +247,45 @@ func TestSubagentProfileMiddlewareAndWaitOnStopped(t *testing.T) {
 	_, err = mgr.Wait(ctx, h.ID)
 	require.ErrorIs(t, err, ErrSubagentStopped)
 }
+
+func TestDrainInboxForRespectsActiveWaiters(t *testing.T) {
+	release := make(chan struct{})
+	workerProv := &stubProvider{
+		fn: func(_ context.Context, _ core.ModelRequest) (*core.ModelResponse, error) {
+			<-release
+
+			return &core.ModelResponse{
+				Message: core.NewTextMessage(core.RoleAssistant, "background result"),
+			}, nil
+		},
+	}
+
+	mgr := NewManager(ManagerConfig{
+		ParentSessionID: "orch_drain",
+		DefaultProvider: workerProv,
+	})
+	defer mgr.StopAll()
+
+	keepAlive := false
+	h, err := mgr.Spawn(context.Background(), SpawnSpec{
+		Role:      "explorer",
+		Prompt:    "scan",
+		KeepAlive: &keepAlive,
+	})
+	require.NoError(t, err)
+
+	// Let worker finish with no active Wait/WaitAll.
+	close(release)
+	require.Eventually(t, func() bool {
+		cur, ok := mgr.Get(h.ID)
+
+		return ok && cur.Status == StatusCompleted
+	}, 2*time.Second, 10*time.Millisecond)
+
+	msgs := mgr.DrainInboxFor(h.ID)
+	require.Len(t, msgs, 1)
+	require.Equal(t, "background result", msgs[0].Content)
+
+	// Subsequent drain is empty (no double delivery).
+	require.Empty(t, mgr.DrainInboxFor(h.ID))
+}

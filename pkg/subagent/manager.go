@@ -153,11 +153,12 @@ type Manager struct {
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 
-	mu          sync.Mutex
-	profiles    map[string]Profile
-	workers     map[string]*worker
-	parentInbox []Message
-	notifyCh    chan struct{}
+	mu            sync.Mutex
+	profiles      map[string]Profile
+	workers       map[string]*worker
+	parentInbox   []Message
+	activeWaiters int
+	notifyCh      chan struct{}
 }
 
 // NewManager creates a new subagent Manager.
@@ -434,6 +435,15 @@ func (m *Manager) List() []Handle {
 // subagent IDs (or any subagent when ids is empty), until no matching subagents
 // remain active, or until ctx is cancelled.
 func (m *Manager) Wait(ctx context.Context, ids ...string) (Message, error) {
+	m.mu.Lock()
+	m.activeWaiters++
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.activeWaiters--
+		m.mu.Unlock()
+	}()
+
 	filter := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		filter[id] = true
@@ -459,9 +469,20 @@ func (m *Manager) Wait(ctx context.Context, ids ...string) (Message, error) {
 // WaitAll blocks until every specified subagent (or all subagents when ids is
 // empty) is no longer in StatusRunning.
 func (m *Manager) WaitAll(ctx context.Context, ids ...string) ([]Handle, error) {
+	m.mu.Lock()
+	m.activeWaiters++
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.activeWaiters--
+		m.mu.Unlock()
+	}()
+
 	for {
 		handles, allSettled, notify := m.checkSettled(ids)
 		if allSettled {
+			m.drainInboxForHandles(handles)
+
 			return handles, nil
 		}
 
@@ -471,6 +492,56 @@ func (m *Manager) WaitAll(ctx context.Context, ids ...string) ([]Handle, error) 
 		case <-notify:
 		}
 	}
+}
+
+// DrainInboxFor atomically pops and returns all queued parent-inbox messages
+// from the given subagent ID, unless a Wait/WaitAll caller is currently active.
+// This lets an orchestrator auto-wake on subagent completion without double-
+// delivering messages that an explicit wait_subagents call is consuming.
+func (m *Manager) DrainInboxFor(id string) []Message {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.activeWaiters > 0 {
+		return nil
+	}
+
+	var (
+		matched []Message
+		kept    []Message
+	)
+	for _, msg := range m.parentInbox {
+		if msg.From == id {
+			matched = append(matched, msg)
+		} else {
+			kept = append(kept, msg)
+		}
+	}
+	m.parentInbox = kept
+
+	return matched
+}
+
+func (m *Manager) drainInboxForHandles(handles []Handle) {
+	if len(handles) == 0 {
+		return
+	}
+
+	settledIDs := make(map[string]bool, len(handles))
+	for _, h := range handles {
+		settledIDs[h.ID] = true
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	kept := m.parentInbox[:0]
+	for _, msg := range m.parentInbox {
+		if !settledIDs[msg.From] {
+			kept = append(kept, msg)
+		}
+	}
+	m.parentInbox = kept
 }
 
 func (m *Manager) runWorker(ctx context.Context, w *worker, initialPrompt string) {
@@ -580,11 +651,17 @@ func (m *Manager) setWorkerStatus(w *worker, st Status, reply, errText string) {
 	w.updatedAt = time.Now().UTC()
 	w.mu.Unlock()
 
+	text := reply
+	if st == StatusFailed && errText != "" {
+		text = errText
+	}
+
 	m.emit(m.rootCtx, core.Event{
 		Type:          core.EventSubagentStateChanged,
 		SubagentID:    w.id,
 		SubagentRole:  w.role,
 		SubagentState: string(st),
+		Text:          text,
 	})
 	m.signalNotify()
 }

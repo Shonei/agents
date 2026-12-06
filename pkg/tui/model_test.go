@@ -1,13 +1,16 @@
 package tui
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Shonei/agents/pkg/approval"
 	"github.com/Shonei/agents/pkg/core"
+	"github.com/Shonei/agents/pkg/provider"
 	"github.com/Shonei/agents/pkg/runtime"
 	"github.com/Shonei/agents/pkg/store"
 	"github.com/Shonei/agents/pkg/subagent"
@@ -175,4 +178,130 @@ func TestFormatTokens(t *testing.T) {
 	require.Equal(t, "24.3k", formatTokens(24300))
 	require.Equal(t, "120k", formatTokens(120000))
 	require.Equal(t, "1.5M", formatTokens(1500000))
+}
+
+type stubTUIProvider struct {
+	fn func(ctx context.Context, req core.ModelRequest) (*core.ModelResponse, error)
+}
+
+func (s *stubTUIProvider) Name() string  { return "stub" }
+func (s *stubTUIProvider) Model() string { return "stub-model" }
+func (s *stubTUIProvider) Generate(ctx context.Context, req core.ModelRequest) (*core.ModelResponse, error) {
+	return s.fn(ctx, req)
+}
+func (s *stubTUIProvider) Stream(ctx context.Context, req core.ModelRequest) (<-chan core.StreamEvent, error) {
+	return provider.StreamFromGenerate(ctx, func(ctx context.Context) (*core.ModelResponse, error) {
+		return s.fn(ctx, req)
+	}), nil
+}
+
+func TestTUISubagentVisibilitySwitchingAndAutoWake(t *testing.T) {
+	var wokePrompt string
+	parentProv := &stubTUIProvider{
+		fn: func(_ context.Context, req core.ModelRequest) (*core.ModelResponse, error) {
+			if len(req.Messages) > 0 {
+				wokePrompt = req.Messages[len(req.Messages)-1].Text()
+			}
+
+			return &core.ModelResponse{
+				Message: core.NewTextMessage(core.RoleAssistant, "got subagent result"),
+			}, nil
+		},
+	}
+
+	parentSess, err := runtime.NewSession(runtime.Config{Provider: parentProv})
+	require.NoError(t, err)
+
+	workerRelease := make(chan struct{})
+	workerProv := &stubTUIProvider{
+		fn: func(_ context.Context, _ core.ModelRequest) (*core.ModelResponse, error) {
+			<-workerRelease
+
+			return &core.ModelResponse{
+				Message: core.NewTextMessage(core.RoleAssistant, "repo scan complete"),
+			}, nil
+		},
+	}
+
+	mgr := subagent.NewManager(subagent.ManagerConfig{
+		ParentSessionID: parentSess.ID(),
+		DefaultProvider: workerProv,
+	})
+	defer mgr.StopAll()
+
+	m := New(Options{
+		AgentName: "coder",
+		ModelName: "stub-model",
+		WorkDir:   t.TempDir(),
+		Session:   parentSess,
+		Subagents: mgr,
+		Meta:      store.SessionMeta{ID: "sess_sub_tui"},
+	})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+
+	keepAlive := false
+	h, err := mgr.Spawn(context.Background(), subagent.SpawnSpec{
+		Role:      "repo-explorer",
+		Prompt:    "explore repo",
+		KeepAlive: &keepAlive,
+	})
+	require.NoError(t, err)
+
+	// Simulate forwarded subagent events arriving in TUI.
+	m.handleSDKEvent(core.Event{
+		Type:          core.EventSubagentSpawned,
+		SubagentID:    h.ID,
+		SubagentRole:  "repo-explorer",
+		SubagentState: string(subagent.StatusRunning),
+		Text:          "explore repo",
+	})
+	m.handleSDKEvent(core.Event{
+		Type:         core.EventSubagentEvent,
+		SubagentID:   h.ID,
+		SubagentRole: "repo-explorer",
+		Inner: &core.Event{
+			Type:      core.EventToolCallStarted,
+			ToolName:  "list_dir",
+			ToolInput: []byte(`{"path":"."}`),
+		},
+	})
+	m.refreshViewport()
+
+	// Main view shows subagent running badge, not the subagent's inner tool call.
+	require.Contains(t, m.View(), "1/1 running")
+	require.NotContains(t, m.viewport.View(), "list_dir")
+
+	// Switch to subagent view via /subagents <id> -> sees subagent header and inner tool call.
+	m.handleSlashCommand("/subagents " + h.ID)
+	require.Equal(t, h.ID, m.activeSubagentID)
+	require.Contains(t, m.View(), "SUBAGENT: "+h.ID)
+	require.Contains(t, m.viewport.View(), "list_dir")
+
+	// Pressing Esc returns to main view.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	require.Empty(t, m.activeSubagentID)
+
+	// Let subagent complete and verify auto-wake triggers a parent turn.
+	close(workerRelease)
+	require.Eventually(t, func() bool {
+		cur, ok := mgr.Get(h.ID)
+
+		return ok && cur.Status == subagent.StatusCompleted
+	}, 2*time.Second, 10*time.Millisecond)
+
+	cmd := m.handleSDKEvent(core.Event{
+		Type:          core.EventSubagentStateChanged,
+		SubagentID:    h.ID,
+		SubagentRole:  "repo-explorer",
+		SubagentState: string(subagent.StatusCompleted),
+		Text:          "repo scan complete",
+	})
+	require.NotNil(t, cmd, "expected auto-wake command on subagent completion")
+
+	msg := cmd()
+	fin, ok := msg.(turnFinishedMsg)
+	require.True(t, ok)
+	require.NoError(t, fin.err)
+	require.Contains(t, wokePrompt, "repo scan complete")
+	require.Contains(t, wokePrompt, h.ID)
 }

@@ -54,7 +54,7 @@ func newSpawnTool(mgr *Manager) tool.Tool {
 
 	return tool.NewTypedTool[args](
 		ToolSpawnSubagent,
-		"Spawn an asynchronous subagent running in the background. Returns its ID and status immediately.",
+		"Spawn an asynchronous subagent running in the background. Returns its ID and status immediately. Subagents automatically notify you when they complete or fail, so you can continue chatting with the user without blocking on wait_subagents unless you need results before proceeding.",
 		schema,
 		func(ctx context.Context, _ tool.Env, in args) (core.ToolResult, error) {
 			handle, err := mgr.Spawn(ctx, SpawnSpec{
@@ -128,7 +128,7 @@ func newWaitTool(mgr *Manager) tool.Tool {
 
 	return tool.NewTypedTool[args](
 		ToolWaitSubagents,
-		"Wait for subagent replies or completion.",
+		"Block until subagent(s) reply or finish. Only call this when you must have the results before responding; otherwise let subagents run in the background and auto-notify you on completion.",
 		schema,
 		func(ctx context.Context, _ tool.Env, in args) (core.ToolResult, error) {
 			if in.Mode == "all" {

@@ -97,6 +97,15 @@ type Model struct {
 	pickingAgent   bool
 	agentPickerIdx int
 
+	subagentViews     map[string]*subagentView
+	subagentOrder     []string
+	activeSubagentID  string
+	pickingSubagent   bool
+	subagentPickerIdx int
+
+	turnInFlight   bool
+	pendingWakeups []string
+
 	lastUsage    core.Usage
 	sessionUsage core.Usage
 	modelCalls   int
@@ -114,7 +123,8 @@ var slashCommands = []slashCommand{
 	{name: "/sessions", desc: "Browse & resume sessions for this directory"},
 	{name: "/new", desc: "Start a fresh session"},
 	{name: "/mode", desc: "Set approval mode (/mode ask|auto|allow-all)"},
-	{name: "/subagents", desc: "Show active subagents"},
+	{name: "/subagents", desc: "Switch to or inspect subagents (/subagents [id])"},
+	{name: "/main", desc: "Return to main orchestrator session view"},
 	{name: "/skills", desc: "List discovered skills"},
 	{name: "/clear", desc: "Clear transcript viewport"},
 	{name: "/help", desc: "Show shortcuts and commands"},
@@ -135,10 +145,11 @@ func New(opts Options) *Model {
 	sp.Spinner = spinner.Dot
 
 	m := &Model{
-		opts:         opts,
-		input:        ta,
-		spinner:      sp,
-		hideThinking: opts.HideThinking,
+		opts:          opts,
+		input:         ta,
+		spinner:       sp,
+		hideThinking:  opts.HideThinking,
+		subagentViews: make(map[string]*subagentView),
 	}
 
 	m.seedTranscriptFromHistory()
@@ -191,10 +202,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case sdkEventMsg:
-		m.handleSDKEvent(msg.ev)
+		cmd := m.handleSDKEvent(msg.ev)
 		m.refreshViewport()
 
-		return m, nil
+		return m, cmd
 
 	case approvalPromptMsg:
 		copyMsg := msg
@@ -205,14 +216,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case turnFinishedMsg:
+		m.turnInFlight = false
 		m.flushStreams()
 		if msg.err != nil {
 			m.appendLine(toolErrStyle.Render("Error: " + msg.err.Error()))
 		}
 		m.persistSession()
+		cmd := m.flushPendingWakeups()
 		m.refreshViewport()
 
-		return m, nil
+		return m, cmd
 
 	case tea.KeyMsg:
 		return m.handleKey(msg)
@@ -320,6 +333,45 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	// 2c. Handle subagent picker overlay.
+	if m.pickingSubagent {
+		items := m.subagentPickerItems()
+		switch msg.String() {
+		case "esc", "ctrl+g", "ctrl+c":
+			m.pickingSubagent = false
+			m.resize()
+
+			return m, nil
+		case "up", "k":
+			if m.subagentPickerIdx > 0 {
+				m.subagentPickerIdx--
+			}
+
+			return m, nil
+		case "down", "j":
+			if m.subagentPickerIdx < len(items)-1 {
+				m.subagentPickerIdx++
+			}
+
+			return m, nil
+		case "enter":
+			if len(items) > 0 && m.subagentPickerIdx < len(items) {
+				target := items[m.subagentPickerIdx]
+				m.pickingSubagent = false
+				m.activeSubagentID = target.id
+				if target.id != "" {
+					m.ensureSubagentView(target.id, "")
+				}
+				m.resize()
+				m.refreshViewport()
+			}
+
+			return m, nil
+		}
+
+		return m, nil
+	}
+
 	// 3. Global shortcuts.
 	switch msg.String() {
 	case "ctrl+c":
@@ -364,6 +416,21 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 		return m, nil
 
+	case "ctrl+g":
+		m.openSubagentPicker()
+
+		return m, nil
+
+	case "esc":
+		if m.activeSubagentID != "" {
+			m.activeSubagentID = ""
+			m.refreshViewport()
+
+			return m, nil
+		}
+
+		return m, nil
+
 	case "pgup", "pgdown":
 		var vpCmd tea.Cmd
 		m.viewport, vpCmd = m.viewport.Update(msg)
@@ -376,6 +443,11 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.input.Reset()
+		if m.activeSubagentID != "" && !strings.HasPrefix(text, "/") {
+			m.sendToActiveSubagent(text, true)
+
+			return m, nil
+		}
 		if m.opts.Session != nil && m.opts.Session.TrySteer(core.NewTextMessage(core.RoleUser, text), true) {
 			m.appendLine(userLabelStyle.Render("You (interrupt & steer): ") + text)
 			m.refreshViewport()
@@ -419,6 +491,12 @@ func (m *Model) submitText(text string) tea.Cmd {
 		return m.handleSlashCommand(text)
 	}
 
+	if m.activeSubagentID != "" {
+		m.sendToActiveSubagent(text, false)
+
+		return nil
+	}
+
 	if m.opts.Session == nil {
 		return nil
 	}
@@ -443,6 +521,7 @@ func (m *Model) submitText(text string) tea.Cmd {
 }
 
 func (m *Model) startTurnCmd(text string) tea.Cmd {
+	m.turnInFlight = true
 	m.appendLine(userLabelStyle.Render("You: ") + text)
 	if m.opts.Meta.Title == "" {
 		title := text
@@ -466,6 +545,7 @@ func (m *Model) startTurnCmd(text string) tea.Cmd {
 }
 
 func (m *Model) resumeTurnCmd(text string) tea.Cmd {
+	m.turnInFlight = true
 	sess := m.opts.Session
 
 	return func() tea.Msg {
@@ -517,22 +597,15 @@ func (m *Model) handleSlashCommand(cmdLine string) tea.Cmd {
 		m.appendLine(systemNoteStyle.Render(m.formatContextReport()))
 		m.refreshViewport()
 
-	case "/subagents":
-		if m.opts.Subagents == nil {
-			m.appendLine(systemNoteStyle.Render("Subagents are not enabled for this agent."))
+	case "/subagents", "/sub":
+		if len(parts) >= 2 {
+			m.selectSubagent(parts[1])
 		} else {
-			list := m.opts.Subagents.List()
-			if len(list) == 0 {
-				m.appendLine(systemNoteStyle.Render("No subagents spawned in this session."))
-			} else {
-				var b strings.Builder
-				b.WriteString("Active subagents:\n")
-				for _, h := range list {
-					fmt.Fprintf(&b, "  - %s (%s): %s\n", h.ID, h.Role, h.Status)
-				}
-				m.appendLine(subagentStyle.Render(strings.TrimRight(b.String(), "\n")))
-			}
+			m.openSubagentPicker()
 		}
+
+	case "/main":
+		m.activeSubagentID = ""
 		m.refreshViewport()
 
 	case "/mode":
@@ -555,8 +628,9 @@ func (m *Model) handleSlashCommand(cmdLine string) tea.Cmd {
 			"  Ctrl+C       Interrupt running loop (or quit when idle)",
 			"  Shift+Tab    Cycle approval mode (ASK -> AUTO -> ALLOW-ALL)",
 			"  Ctrl+O       Open session picker for current directory",
+			"  Ctrl+G       Open subagent switcher (Esc returns to main)",
 			"  Ctrl+T       Toggle thinking blocks",
-			"Commands: /agent [name], /context, /new, /sessions, /subagents, /skills, /mode <ask|auto|allow-all>, /clear, /quit",
+			"Commands: /agent [name], /context, /new, /sessions, /subagents [id], /main, /skills, /mode <ask|auto|allow-all>, /clear, /quit",
 		}, "\n")
 		m.appendLine(systemNoteStyle.Render(help))
 		m.refreshViewport()
@@ -569,7 +643,7 @@ func (m *Model) handleSlashCommand(cmdLine string) tea.Cmd {
 	return nil
 }
 
-func (m *Model) handleSDKEvent(ev core.Event) {
+func (m *Model) handleSDKEvent(ev core.Event) tea.Cmd {
 	switch ev.Type {
 	case core.EventThinkingDelta:
 		m.streamThinking.WriteString(ev.Text)
@@ -607,10 +681,31 @@ func (m *Model) handleSDKEvent(ev core.Event) {
 		m.flushStreams()
 		m.appendLine(warningTextStyle.Render("⏸ Session paused. Provide extra context and press Enter to resume."))
 	case core.EventSubagentSpawned:
-		m.appendLine(subagentStyle.Render(fmt.Sprintf("◈ Subagent spawned: %s (%s)", ev.SubagentID, ev.SubagentRole)))
+		sv := m.ensureSubagentView(ev.SubagentID, ev.SubagentRole)
+		sv.status = ev.SubagentState
+		sv.prompt = ev.Text
+		sv.lastActivity = "spawned"
+		if strings.TrimSpace(ev.Text) != "" {
+			sv.appendLine(userLabelStyle.Render("Prompt: ") + strings.TrimSpace(ev.Text))
+		}
+		m.appendLine(subagentStyle.Render(
+			fmt.Sprintf("◈ Subagent spawned: %s (%s) — Ctrl+G or /subagents to inspect", ev.SubagentID, ev.SubagentRole),
+		))
+	case core.EventSubagentEvent:
+		if ev.Inner != nil {
+			m.handleSubagentInnerEvent(ev.SubagentID, ev.SubagentRole, *ev.Inner)
+		}
+	case core.EventSubagentStateChanged:
+		return m.handleSubagentStateChanged(ev)
 	case core.EventSubagentMessage:
 		m.appendLine(subagentStyle.Render(fmt.Sprintf("◈ [%s] %s", ev.SubagentRole, truncate(ev.Text, 200))))
 	case core.EventSubagentStopped:
+		if sv, ok := m.subagentViews[ev.SubagentID]; ok {
+			sv.status = string(subagent.StatusStopped)
+			sv.lastActivity = "stopped"
+			sv.flushStreams(m.hideThinking)
+			sv.appendLine(subagentStyle.Render("◈ Subagent stopped"))
+		}
 		m.appendLine(subagentStyle.Render(fmt.Sprintf("◈ Subagent stopped: %s", ev.SubagentID)))
 	case core.EventCompacted:
 		m.compactions++
@@ -618,6 +713,8 @@ func (m *Model) handleSDKEvent(ev core.Event) {
 	case core.EventWarning:
 		m.appendLine(warningTextStyle.Render("⚠ " + ev.Text))
 	}
+
+	return nil
 }
 
 func (m *Model) flushStreams() {
@@ -739,6 +836,7 @@ func (m *Model) switchToAgent(agentName string) {
 	m.streamText.Reset()
 	m.streamThinking.Reset()
 	m.resetContextStats()
+	m.resetSubagentState()
 	m.appendLine(systemNoteStyle.Render(fmt.Sprintf("Switched to agent %q (%s) — new session %s", agentName, modelName, meta.ID)))
 }
 
@@ -796,6 +894,7 @@ func (m *Model) switchSession(resumeID string) {
 	m.streamText.Reset()
 	m.streamThinking.Reset()
 	m.resetContextStats()
+	m.resetSubagentState()
 	m.seedTranscriptFromHistory()
 	if resumeID == "" {
 		m.appendLine(systemNoteStyle.Render("Started new session " + meta.ID))
@@ -863,7 +962,7 @@ func (m *Model) resize() {
 	overlayHeight := 0
 	if m.pendingApproval != nil {
 		overlayHeight = 6
-	} else if m.pickingSession || m.pickingAgent {
+	} else if m.pickingSession || m.pickingAgent || m.pickingSubagent {
 		overlayHeight = 10
 	}
 
@@ -894,18 +993,32 @@ func (m *Model) refreshViewport() {
 		return
 	}
 
-	wrapWidth := max(20, m.width-4)
-	lines := make([]string, 0, len(m.transcript)+2)
+	transcript := m.transcript
+	streamThinking := &m.streamThinking
+	streamText := &m.streamText
+	assistantLabel := "Assistant:"
 
-	for i := range m.transcript {
-		it := &m.transcript[i]
+	if m.activeSubagentID != "" {
+		if sv, ok := m.subagentViews[m.activeSubagentID]; ok {
+			transcript = sv.transcript
+			streamThinking = &sv.streamThinking
+			streamText = &sv.streamText
+			assistantLabel = fmt.Sprintf("Subagent (%s):", sv.role)
+		}
+	}
+
+	wrapWidth := max(20, m.width-4)
+	lines := make([]string, 0, len(transcript)+2)
+
+	for i := range transcript {
+		it := &transcript[i]
 		if it.kind == itemAssistantMarkdown {
 			if it.cached == "" || it.cachedAt != wrapWidth {
 				rendered := it.text
 				if m.mdRenderer != nil {
 					rendered = m.mdRenderer.Render(it.text)
 				}
-				it.cached = assistantLabelStyle.Render("Assistant:") + "\n" + rendered
+				it.cached = assistantLabelStyle.Render(assistantLabel) + "\n" + rendered
 				it.cachedAt = wrapWidth
 			}
 			lines = append(lines, it.cached)
@@ -920,20 +1033,20 @@ func (m *Model) refreshViewport() {
 		}
 	}
 
-	if !m.hideThinking && m.streamThinking.Len() > 0 {
-		thinking := thinkingStyle.Render("💭 " + m.streamThinking.String())
+	if !m.hideThinking && streamThinking.Len() > 0 {
+		thinking := thinkingStyle.Render("💭 " + streamThinking.String())
 		if m.width > 4 {
 			thinking = lipgloss.NewStyle().Width(m.width - 2).Render(thinking)
 		}
 		lines = append(lines, thinking)
 	}
 
-	if m.streamText.Len() > 0 {
-		rendered := m.streamText.String()
+	if streamText.Len() > 0 {
+		rendered := streamText.String()
 		if m.mdRenderer != nil {
 			rendered = m.mdRenderer.Render(rendered)
 		}
-		lines = append(lines, assistantLabelStyle.Render("Assistant:")+"\n"+rendered)
+		lines = append(lines, assistantLabelStyle.Render(assistantLabel)+"\n"+rendered)
 	}
 
 	m.viewport.SetContent(strings.Join(lines, "\n\n"))
@@ -947,13 +1060,25 @@ func (m *Model) View() string {
 	}
 
 	// Top header
-	dirName := filepath.Base(m.opts.WorkDir)
-	subCount := 0
-	if m.opts.Subagents != nil {
-		subCount = len(m.opts.Subagents.List())
+	var headerText string
+	if m.activeSubagentID != "" {
+		role := "worker"
+		st := "unknown"
+		if sv, ok := m.subagentViews[m.activeSubagentID]; ok {
+			role = sv.role
+			st = sv.status
+		}
+		headerText = fmt.Sprintf(" ◈ SUBAGENT: %s (%s)  │  status: %s  │  Esc or /main to return",
+			m.activeSubagentID, role, st)
+	} else {
+		dirName := filepath.Base(m.opts.WorkDir)
+		subCount := len(m.subagentOrder)
+		if subCount == 0 && m.opts.Subagents != nil {
+			subCount = len(m.opts.Subagents.List())
+		}
+		headerText = fmt.Sprintf(" agents v2  │  %s (%s)  │  dir: %s  │  session: %s  │  subagents: %d",
+			m.opts.AgentName, m.opts.ModelName, dirName, m.opts.Meta.ID, subCount)
 	}
-	headerText := fmt.Sprintf(" agents v2  │  %s (%s)  │  dir: %s  │  session: %s  │  subagents: %d",
-		m.opts.AgentName, m.opts.ModelName, dirName, m.opts.Meta.ID, subCount)
 	header := headerStyle.Width(m.width).Render(headerText)
 
 	// Optional overlay
@@ -964,6 +1089,8 @@ func (m *Model) View() string {
 		overlay = m.renderSessionPicker()
 	} else if m.pickingAgent {
 		overlay = m.renderAgentPicker()
+	} else if m.pickingSubagent {
+		overlay = m.renderSubagentPicker()
 	} else if hint := m.renderSlashHint(); hint != "" {
 		overlay = hint
 	}
@@ -982,10 +1109,16 @@ func (m *Model) View() string {
 		mode = m.opts.Gate.Mode()
 	}
 
-	status := statusBarStyle.Width(m.width).Render(
-		fmt.Sprintf("%s  │  %s  │  %s  │  Ctrl+C: interrupt/quit  Shift+Tab: mode  Ctrl+O: sessions  /help",
-			modeBadge(mode), stateStr, m.contextBadge()),
-	)
+	statusParts := []string{modeBadge(mode), stateStr, m.contextBadge()}
+	if badge := m.subagentBadge(); badge != "" {
+		statusParts = append(statusParts, badge)
+	}
+	if m.activeSubagentID != "" {
+		statusParts = append(statusParts, "Enter: send to subagent  Alt+Enter: interrupt & steer  Esc: main  Ctrl+G: switch")
+	} else {
+		statusParts = append(statusParts, "Ctrl+C: interrupt/quit  Shift+Tab: mode  Ctrl+O: sessions  Ctrl+G: subagents  /help")
+	}
+	status := statusBarStyle.Width(m.width).Render(strings.Join(statusParts, "  │  "))
 
 	sections := []string{header, m.viewport.View()}
 	if overlay != "" {

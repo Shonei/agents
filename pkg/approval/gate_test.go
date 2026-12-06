@@ -2,6 +2,8 @@ package approval
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -84,6 +86,66 @@ func TestAutoModeBashSafetyClassifier(t *testing.T) {
 	dec, err = unsafeGate.Approve(context.Background(), tool.ApprovalRequest{
 		ToolName: "bash",
 		Details:  map[string]any{"command": "rm -rf /"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, tool.ApprovalAllow, dec)
+	require.False(t, prompted)
+}
+
+func TestAutoModeWorkDirRelativeAndSymlink(t *testing.T) {
+	workDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	// Create a symlink inside workDir pointing outside workDir.
+	escapeLink := filepath.Join(workDir, "escape")
+	require.NoError(t, os.Symlink(outsideDir, escapeLink))
+
+	var prompted bool
+	gate := NewGate(GateConfig{
+		InitialMode: ModeAuto,
+		WorkDir:     workDir,
+		Prompt: tool.ApprovalGateFunc(func(_ context.Context, _ tool.ApprovalRequest) (tool.ApprovalDecision, error) {
+			prompted = true
+
+			return tool.ApprovalDeny, nil
+		}),
+	})
+
+	// Relative path inside workDir (even though process CWD != workDir) -> auto-approved.
+	dec, err := gate.Approve(context.Background(), tool.ApprovalRequest{
+		ToolName: "write_to_file",
+		Details:  map[string]any{"path": "sub/new_file.go"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, tool.ApprovalAllow, dec)
+	require.False(t, prompted)
+
+	// Path through symlink escaping workDir -> must escalate to prompt.
+	dec, err = gate.Approve(context.Background(), tool.ApprovalRequest{
+		ToolName: "write_to_file",
+		Details:  map[string]any{"path": filepath.Join(escapeLink, "secret.txt")},
+	})
+	require.NoError(t, err)
+	require.Equal(t, tool.ApprovalDeny, dec)
+	require.True(t, prompted)
+
+	// Symlinked workDir itself (like /var -> /private/var on macOS) must still auto-approve inside files.
+	symWorkDir := filepath.Join(t.TempDir(), "linked-workspace")
+	require.NoError(t, os.Symlink(workDir, symWorkDir))
+
+	prompted = false
+	symGate := NewGate(GateConfig{
+		InitialMode: ModeAuto,
+		WorkDir:     symWorkDir,
+		Prompt: tool.ApprovalGateFunc(func(_ context.Context, _ tool.ApprovalRequest) (tool.ApprovalDecision, error) {
+			prompted = true
+
+			return tool.ApprovalDeny, nil
+		}),
+	})
+	dec, err = symGate.Approve(context.Background(), tool.ApprovalRequest{
+		ToolName: "write_to_file",
+		Details:  map[string]any{"path": "sub/new_file.go"},
 	})
 	require.NoError(t, err)
 	require.Equal(t, tool.ApprovalAllow, dec)

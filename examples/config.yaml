@@ -7,6 +7,14 @@ skills_dir: ~/agents/skills
 providers:
   gemini:
     api_key_env: GEMINI_API_KEY
+    # To use Vertex AI (ADC) for all `provider: gemini` agents instead of an API key:
+    # backend: vertex
+    # project: your-gcp-project-id
+    # location: global
+  # Or define a dedicated `vertex` provider to mix API-key and Vertex AI agents:
+  # vertex:
+  #   project: your-gcp-project-id
+  #   location: global
   openrouter:
     api_key_env: OPENROUTER_API_KEY
 

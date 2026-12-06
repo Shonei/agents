@@ -109,10 +109,11 @@ func runTUI(initialMsg string) error {
 	agentOptions := make([]tui.AgentOption, 0, len(cfg.Agents))
 	for name, ac := range cfg.Agents {
 		agentOptions = append(agentOptions, tui.AgentOption{
-			Name:        name,
-			Provider:    ac.Provider,
-			Model:       ac.Model,
-			Description: ac.Description,
+			Name:             name,
+			Provider:         ac.Provider,
+			Model:            ac.Model,
+			Description:      ac.Description,
+			MaxContextTokens: ac.MaxContextTokens,
 		})
 	}
 	sort.Slice(agentOptions, func(i, j int) bool {
@@ -127,20 +128,21 @@ func runTUI(initialMsg string) error {
 	}
 
 	return tui.Run(tui.Options{
-		AgentName:    agentName,
-		ModelName:    agentCfg.Model,
-		WorkDir:      workDir,
-		Session:      sess,
-		Meta:         meta,
-		Subagents:    mgr,
-		Gate:         gate,
-		Store:        sessionStore,
-		Bridge:       bridge,
-		HideThinking: cfg.HideThinking,
-		Agents:       agentOptions,
-		SkillNames:   skillNames,
-		NewSession:   builder.build,
-		SwitchAgent:  builder.switchAgent,
-		InitialMsg:   initialMsg,
+		AgentName:        agentName,
+		ModelName:        agentCfg.Model,
+		MaxContextTokens: agentCfg.MaxContextTokens,
+		WorkDir:          workDir,
+		Session:          sess,
+		Meta:             meta,
+		Subagents:        mgr,
+		Gate:             gate,
+		Store:            sessionStore,
+		Bridge:           bridge,
+		HideThinking:     cfg.HideThinking,
+		Agents:           agentOptions,
+		SkillNames:       skillNames,
+		NewSession:       builder.build,
+		SwitchAgent:      builder.switchAgent,
+		InitialMsg:       initialMsg,
 	})
 }

@@ -65,6 +65,7 @@ type SpawnSpec struct {
 	Approval     tool.ApprovalGate
 	WorkDir      string
 	MaxSteps     int
+	Middleware   []runtime.Middleware
 	// KeepAlive keeps the subagent alive in StatusWaiting after completing a turn
 	// so the orchestrator can send follow-up messages. Defaults to true when nil.
 	KeepAlive *bool
@@ -180,7 +181,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 		rootCancel:      rCancel,
 		profiles:        make(map[string]Profile),
 		workers:         make(map[string]*worker),
-		notifyCh:        make(chan struct{}, 1),
+		notifyCh:        make(chan struct{}),
 	}
 }
 
@@ -269,6 +270,7 @@ func (m *Manager) Spawn(_ context.Context, spec SpawnSpec) (Handle, error) {
 		Approval:     resolved.Approval,
 		WorkDir:      resolved.WorkDir,
 		MaxSteps:     resolved.MaxSteps,
+		Middleware:   resolved.Middleware,
 	})
 	if err != nil {
 		return Handle{}, fmt.Errorf("create subagent session: %w", err)
@@ -330,13 +332,23 @@ func (m *Manager) Send(id, content string, interrupt bool) error {
 		return fmt.Errorf("%w: %s (status=%s)", ErrSubagentStopped, id, st)
 	case StatusRunning:
 		msg := core.NewTextMessage(core.RoleUser, content)
-		if interrupt {
-			w.session.InterruptAndSteer(msg)
-		} else {
-			w.session.Steer(msg)
+		if w.session.TrySteer(msg, interrupt) {
+			return nil
 		}
-
-		return nil
+		// Worker finished its turn right before TrySteer; re-check status and
+		// deliver to inbox if it transitioned to waiting/paused.
+		w.mu.Lock()
+		st = w.status
+		w.mu.Unlock()
+		if st == StatusStopped || st == StatusCompleted || st == StatusFailed {
+			return fmt.Errorf("%w: %s (status=%s)", ErrSubagentStopped, id, st)
+		}
+		select {
+		case w.inbox <- content:
+			return nil
+		default:
+			return fmt.Errorf("subagent %s inbox is full", id)
+		}
 	case StatusWaiting, StatusPaused:
 		select {
 		case w.inbox <- content:
@@ -419,7 +431,8 @@ func (m *Manager) List() []Handle {
 }
 
 // Wait blocks until a message arrives in the parent inbox from any of the given
-// subagent IDs (or any subagent when ids is empty), or until ctx is cancelled.
+// subagent IDs (or any subagent when ids is empty), until no matching subagents
+// remain active, or until ctx is cancelled.
 func (m *Manager) Wait(ctx context.Context, ids ...string) (Message, error) {
 	filter := make(map[string]bool, len(ids))
 	for _, id := range ids {
@@ -427,14 +440,18 @@ func (m *Manager) Wait(ctx context.Context, ids ...string) (Message, error) {
 	}
 
 	for {
-		if msg, ok := m.popInbox(filter); ok {
+		msg, ok, hasActive, notify := m.pollInbox(filter)
+		if ok {
 			return msg, nil
+		}
+		if !hasActive {
+			return Message{}, ErrSubagentStopped
 		}
 
 		select {
 		case <-ctx.Done():
 			return Message{}, ctx.Err()
-		case <-m.notifyCh:
+		case <-notify:
 		}
 	}
 }
@@ -443,7 +460,7 @@ func (m *Manager) Wait(ctx context.Context, ids ...string) (Message, error) {
 // empty) is no longer in StatusRunning.
 func (m *Manager) WaitAll(ctx context.Context, ids ...string) ([]Handle, error) {
 	for {
-		handles, allSettled := m.checkSettled(ids)
+		handles, allSettled, notify := m.checkSettled(ids)
 		if allSettled {
 			return handles, nil
 		}
@@ -451,7 +468,7 @@ func (m *Manager) WaitAll(ctx context.Context, ids ...string) ([]Handle, error) 
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-m.notifyCh:
+		case <-notify:
 		}
 	}
 }
@@ -490,7 +507,6 @@ func (m *Manager) runWorker(ctx context.Context, w *worker, initialPrompt string
 				return
 			}
 
-			m.setWorkerStatus(w, StatusFailed, "", err.Error())
 			m.pushParentInbox(Message{
 				From:      w.id,
 				Role:      w.role,
@@ -500,6 +516,7 @@ func (m *Manager) runWorker(ctx context.Context, w *worker, initialPrompt string
 				Final:     true,
 				Timestamp: time.Now().UTC(),
 			})
+			m.setWorkerStatus(w, StatusFailed, "", err.Error())
 
 			return
 		}
@@ -517,7 +534,6 @@ func (m *Manager) runWorker(ctx context.Context, w *worker, initialPrompt string
 				nextStatus = StatusWaiting
 			}
 
-			m.setWorkerStatus(w, nextStatus, reply, "")
 			m.pushParentInbox(Message{
 				From:      w.id,
 				Role:      w.role,
@@ -526,6 +542,7 @@ func (m *Manager) runWorker(ctx context.Context, w *worker, initialPrompt string
 				Final:     !w.keepAlive,
 				Timestamp: time.Now().UTC(),
 			})
+			m.setWorkerStatus(w, nextStatus, reply, "")
 
 			if !w.keepAlive {
 				return
@@ -586,7 +603,7 @@ func (m *Manager) pushParentInbox(msg Message) {
 	m.signalNotify()
 }
 
-func (m *Manager) popInbox(filter map[string]bool) (Message, bool) {
+func (m *Manager) pollInbox(filter map[string]bool) (Message, bool, bool, <-chan struct{}) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -594,14 +611,27 @@ func (m *Manager) popInbox(filter map[string]bool) (Message, bool) {
 		if len(filter) == 0 || filter[msg.From] {
 			m.parentInbox = append(m.parentInbox[:i], m.parentInbox[i+1:]...)
 
-			return msg, true
+			return msg, true, true, m.notifyCh
 		}
 	}
 
-	return Message{}, false
+	hasActive := false
+	for id, w := range m.workers {
+		if len(filter) > 0 && !filter[id] {
+			continue
+		}
+		st := w.snapshot().Status
+		if st == StatusRunning || st == StatusWaiting || st == StatusPaused {
+			hasActive = true
+
+			break
+		}
+	}
+
+	return Message{}, false, hasActive, m.notifyCh
 }
 
-func (m *Manager) checkSettled(ids []string) ([]Handle, bool) {
+func (m *Manager) checkSettled(ids []string) ([]Handle, bool, <-chan struct{}) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -628,14 +658,14 @@ func (m *Manager) checkSettled(ids []string) ([]Handle, bool) {
 		}
 	}
 
-	return handles, settled
+	return handles, settled, m.notifyCh
 }
 
 func (m *Manager) signalNotify() {
-	select {
-	case m.notifyCh <- struct{}{}:
-	default:
-	}
+	m.mu.Lock()
+	close(m.notifyCh)
+	m.notifyCh = make(chan struct{})
+	m.mu.Unlock()
 }
 
 func (m *Manager) resolveSpec(spec SpawnSpec) (SpawnSpec, error) {
@@ -672,6 +702,9 @@ func (m *Manager) resolveSpec(spec SpawnSpec) (SpawnSpec, error) {
 		}
 		if out.MaxSteps == 0 {
 			out.MaxSteps = prof.MaxSteps
+		}
+		if len(out.Middleware) == 0 && len(prof.Middleware) > 0 {
+			out.Middleware = append([]runtime.Middleware(nil), prof.Middleware...)
 		}
 	}
 

@@ -250,6 +250,29 @@ func (s *Session) InterruptAndSteer(msg core.Message) {
 	}
 }
 
+// TrySteer atomically enqueues msg onto the steering queue if the session is
+// currently running (optionally interrupting the active step) and returns true.
+// If the session is not running, it does nothing and returns false.
+func (s *Session) TrySteer(msg core.Message, interrupt bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.state != StateRunning {
+		return false
+	}
+
+	s.steeringQueue = append(s.steeringQueue, msg)
+	if interrupt {
+		s.interruptMode = interruptRedirect
+		s.interruptReason = "redirected by user"
+		if s.stepCancel != nil {
+			s.stepCancel()
+		}
+	}
+
+	return true
+}
+
 // Stop permanently cancels the session and prevents further turns.
 func (s *Session) Stop() {
 	s.mu.Lock()
@@ -334,7 +357,7 @@ func (s *Session) runLoop(parentCtx context.Context) (*TurnResult, error) {
 
 		stepCtx, stepCancel := s.beginStep(parentCtx)
 
-		resp, err := s.callModel(stepCtx, step)
+		resp, mctx, err := s.callModel(stepCtx, step)
 		s.endStep(stepCancel)
 
 		if err != nil {
@@ -360,6 +383,16 @@ func (s *Session) runLoop(parentCtx context.Context) (*TurnResult, error) {
 		s.history = append(s.history, resp.Message)
 		s.mu.Unlock()
 
+		mctx.Response = resp
+		for _, mw := range s.middleware {
+			if mwErr := mw.AfterModel(parentCtx, mctx); mwErr != nil {
+				s.emit(parentCtx, core.Event{Type: core.EventError, Step: step, Text: mwErr.Error()})
+				s.finishNonPaused(mwErr)
+
+				return nil, mwErr
+			}
+		}
+
 		msgCopy := resp.Message
 		lastMsg = &msgCopy
 
@@ -372,13 +405,15 @@ func (s *Session) runLoop(parentCtx context.Context) (*TurnResult, error) {
 
 		toolUses := resp.Message.ToolUses()
 		if len(toolUses) == 0 {
-			// Check if steering arrived while the model was generating; if so,
-			// inject it and continue the turn instead of terminating early.
-			if s.drainSteering(parentCtx, step) {
+			// Atomically check if steering arrived while the model was generating
+			// before transitioning to StateIdle so TrySteer cannot race with turn end.
+			s.mu.Lock()
+			if len(s.steeringQueue) > 0 {
+				s.mu.Unlock()
+				s.drainSteering(parentCtx, step)
+
 				continue
 			}
-
-			s.mu.Lock()
 			if s.state == StateRunning {
 				s.state = StateIdle
 			}
@@ -441,7 +476,7 @@ func (s *Session) runLoop(parentCtx context.Context) (*TurnResult, error) {
 	}, ErrMaxStepsReached
 }
 
-func (s *Session) callModel(stepCtx context.Context, step int) (*core.ModelResponse, error) {
+func (s *Session) callModel(stepCtx context.Context, step int) (*core.ModelResponse, *ModelCallContext, error) {
 	req := &core.ModelRequest{
 		System:      s.buildSystemPrompt(),
 		Messages:    s.History(),
@@ -466,7 +501,7 @@ func (s *Session) callModel(stepCtx context.Context, step int) (*core.ModelRespo
 
 	for _, mw := range s.middleware {
 		if err := mw.BeforeModel(stepCtx, mctx); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -480,7 +515,7 @@ func (s *Session) callModel(stepCtx context.Context, step int) (*core.ModelRespo
 	if s.streaming {
 		ch, streamErr := s.provider.Stream(stepCtx, *req)
 		if streamErr != nil {
-			return nil, streamErr
+			return nil, nil, streamErr
 		}
 		resp, err = provider.CollectStream(stepCtx, ch, func(ev core.StreamEvent) {
 			switch ev.Type {
@@ -495,17 +530,10 @@ func (s *Session) callModel(stepCtx context.Context, step int) (*core.ModelRespo
 	}
 
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	mctx.Response = resp
-	for _, mw := range s.middleware {
-		if mwErr := mw.AfterModel(stepCtx, mctx); mwErr != nil {
-			return nil, mwErr
-		}
-	}
-
-	return resp, nil
+	return resp, mctx, nil
 }
 
 func (s *Session) executeTools(

@@ -22,10 +22,11 @@ import (
 
 // AgentOption describes a configured agent available for live switching via /agent.
 type AgentOption struct {
-	Name        string
-	Provider    string
-	Model       string
-	Description string
+	Name             string
+	Provider         string
+	Model            string
+	Description      string
+	MaxContextTokens int
 }
 
 // SwitchAgentFunc switches the active agent profile and returns the new session,
@@ -37,21 +38,22 @@ type SessionFactory func(resumeID string) (*runtime.Session, *subagent.Manager, 
 
 // Options configures the Bubble Tea TUI.
 type Options struct {
-	AgentName    string
-	ModelName    string
-	WorkDir      string
-	Session      *runtime.Session
-	Meta         store.SessionMeta
-	Subagents    *subagent.Manager
-	Gate         *approval.Gate
-	Store        store.Store
-	Bridge       *Bridge
-	HideThinking bool
-	Agents       []AgentOption
-	SkillNames   []string
-	NewSession   SessionFactory
-	SwitchAgent  SwitchAgentFunc
-	InitialMsg   string
+	AgentName        string
+	ModelName        string
+	MaxContextTokens int
+	WorkDir          string
+	Session          *runtime.Session
+	Meta             store.SessionMeta
+	Subagents        *subagent.Manager
+	Gate             *approval.Gate
+	Store            store.Store
+	Bridge           *Bridge
+	HideThinking     bool
+	Agents           []AgentOption
+	SkillNames       []string
+	NewSession       SessionFactory
+	SwitchAgent      SwitchAgentFunc
+	InitialMsg       string
 }
 
 type transcriptKind int
@@ -94,6 +96,11 @@ type Model struct {
 
 	pickingAgent   bool
 	agentPickerIdx int
+
+	lastUsage    core.Usage
+	sessionUsage core.Usage
+	modelCalls   int
+	compactions  int
 }
 
 type slashCommand struct {
@@ -103,6 +110,7 @@ type slashCommand struct {
 
 var slashCommands = []slashCommand{
 	{name: "/agent", desc: "Switch agent profile (/agent [name])"},
+	{name: "/context", desc: "Show current context and token usage"},
 	{name: "/sessions", desc: "Browse & resume sessions for this directory"},
 	{name: "/new", desc: "Start a fresh session"},
 	{name: "/mode", desc: "Set approval mode (/mode ask|auto|allow-all)"},
@@ -368,9 +376,8 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.input.Reset()
-		if m.opts.Session != nil && m.opts.Session.State() == runtime.StateRunning {
+		if m.opts.Session != nil && m.opts.Session.TrySteer(core.NewTextMessage(core.RoleUser, text), true) {
 			m.appendLine(userLabelStyle.Render("You (interrupt & steer): ") + text)
-			m.opts.Session.InterruptAndSteer(core.NewTextMessage(core.RoleUser, text))
 			m.refreshViewport()
 
 			return m, nil
@@ -417,9 +424,8 @@ func (m *Model) submitText(text string) tea.Cmd {
 	}
 
 	// If the session is currently running, Steer without cancelling in-flight work.
-	if m.opts.Session.State() == runtime.StateRunning {
+	if m.opts.Session.TrySteer(core.NewTextMessage(core.RoleUser, text), false) {
 		m.appendLine(userLabelStyle.Render("You (steer): ") + text)
-		m.opts.Session.Steer(core.NewTextMessage(core.RoleUser, text))
 		m.refreshViewport()
 
 		return nil
@@ -507,6 +513,10 @@ func (m *Model) handleSlashCommand(cmdLine string) tea.Cmd {
 		m.transcript = nil
 		m.refreshViewport()
 
+	case "/context", "/ctx":
+		m.appendLine(systemNoteStyle.Render(m.formatContextReport()))
+		m.refreshViewport()
+
 	case "/subagents":
 		if m.opts.Subagents == nil {
 			m.appendLine(systemNoteStyle.Render("Subagents are not enabled for this agent."))
@@ -546,7 +556,7 @@ func (m *Model) handleSlashCommand(cmdLine string) tea.Cmd {
 			"  Shift+Tab    Cycle approval mode (ASK -> AUTO -> ALLOW-ALL)",
 			"  Ctrl+O       Open session picker for current directory",
 			"  Ctrl+T       Toggle thinking blocks",
-			"Commands: /agent [name], /new, /sessions, /subagents, /skills, /mode <ask|auto|allow-all>, /clear, /quit",
+			"Commands: /agent [name], /context, /new, /sessions, /subagents, /skills, /mode <ask|auto|allow-all>, /clear, /quit",
 		}, "\n")
 		m.appendLine(systemNoteStyle.Render(help))
 		m.refreshViewport()
@@ -568,6 +578,11 @@ func (m *Model) handleSDKEvent(ev core.Event) {
 	case core.EventMessageCompleted:
 		m.flushStreams()
 		if ev.Usage != nil && (ev.Usage.InputTokens > 0 || ev.Usage.OutputTokens > 0) {
+			m.lastUsage = *ev.Usage
+			m.sessionUsage.InputTokens += ev.Usage.InputTokens
+			m.sessionUsage.OutputTokens += ev.Usage.OutputTokens
+			m.sessionUsage.CachedTokens += ev.Usage.CachedTokens
+			m.modelCalls++
 			m.appendLine(systemNoteStyle.Render(
 				fmt.Sprintf("[tokens in=%d out=%d]", ev.Usage.InputTokens, ev.Usage.OutputTokens),
 			))
@@ -598,6 +613,7 @@ func (m *Model) handleSDKEvent(ev core.Event) {
 	case core.EventSubagentStopped:
 		m.appendLine(subagentStyle.Render(fmt.Sprintf("◈ Subagent stopped: %s", ev.SubagentID)))
 	case core.EventCompacted:
+		m.compactions++
 		m.appendLine(systemNoteStyle.Render("⚡ Context compacted"))
 	case core.EventWarning:
 		m.appendLine(warningTextStyle.Render("⚠ " + ev.Text))
@@ -709,12 +725,20 @@ func (m *Model) switchToAgent(agentName string) {
 
 	m.opts.AgentName = agentName
 	m.opts.ModelName = modelName
+	for _, a := range m.opts.Agents {
+		if a.Name == agentName {
+			m.opts.MaxContextTokens = a.MaxContextTokens
+
+			break
+		}
+	}
 	m.opts.Session = sess
 	m.opts.Subagents = mgr
 	m.opts.Meta = meta
 	m.transcript = nil
 	m.streamText.Reset()
 	m.streamThinking.Reset()
+	m.resetContextStats()
 	m.appendLine(systemNoteStyle.Render(fmt.Sprintf("Switched to agent %q (%s) — new session %s", agentName, modelName, meta.ID)))
 }
 
@@ -771,6 +795,7 @@ func (m *Model) switchSession(resumeID string) {
 	m.transcript = nil
 	m.streamText.Reset()
 	m.streamThinking.Reset()
+	m.resetContextStats()
 	m.seedTranscriptFromHistory()
 	if resumeID == "" {
 		m.appendLine(systemNoteStyle.Render("Started new session " + meta.ID))
@@ -958,8 +983,8 @@ func (m *Model) View() string {
 	}
 
 	status := statusBarStyle.Width(m.width).Render(
-		fmt.Sprintf("%s  │  %s  │  Ctrl+C: interrupt/quit  Shift+Tab: mode  Ctrl+O: sessions  /help",
-			modeBadge(mode), stateStr),
+		fmt.Sprintf("%s  │  %s  │  %s  │  Ctrl+C: interrupt/quit  Shift+Tab: mode  Ctrl+O: sessions  /help",
+			modeBadge(mode), stateStr, m.contextBadge()),
 	)
 
 	sections := []string{header, m.viewport.View()}
@@ -1076,4 +1101,78 @@ func truncate(s string, maxLen int) string {
 	}
 
 	return s[:maxLen] + "..."
+}
+
+func (m *Model) resetContextStats() {
+	m.lastUsage = core.Usage{}
+	m.sessionUsage = core.Usage{}
+	m.modelCalls = 0
+	m.compactions = 0
+}
+
+func (m *Model) contextBadge() string {
+	in := m.lastUsage.InputTokens
+	maxCtx := m.opts.MaxContextTokens
+	if maxCtx > 0 {
+		pct := (in * 100) / maxCtx
+
+		return fmt.Sprintf("ctx: %s/%s (%d%%)", formatTokens(in), formatTokens(maxCtx), pct)
+	}
+
+	return fmt.Sprintf("ctx: %s", formatTokens(in))
+}
+
+func (m *Model) formatContextReport() string {
+	in := m.lastUsage.InputTokens
+	maxCtx := m.opts.MaxContextTokens
+
+	var b strings.Builder
+	b.WriteString("Context usage:\n")
+	if maxCtx > 0 {
+		pct := (in * 100) / maxCtx
+		fmt.Fprintf(&b, "  Current window: %s / %s tokens (%d%%)", formatTokens(in), formatTokens(maxCtx), pct)
+	} else {
+		fmt.Fprintf(&b, "  Current window: %s tokens (no compaction limit configured)", formatTokens(in))
+	}
+	if m.lastUsage.CachedTokens > 0 {
+		fmt.Fprintf(&b, " (cached: %s)", formatTokens(m.lastUsage.CachedTokens))
+	}
+	b.WriteString("\n")
+
+	fmt.Fprintf(&b, "  Session totals: in=%s, out=%s", formatTokens(m.sessionUsage.InputTokens), formatTokens(m.sessionUsage.OutputTokens))
+	if m.sessionUsage.CachedTokens > 0 {
+		fmt.Fprintf(&b, ", cached=%s", formatTokens(m.sessionUsage.CachedTokens))
+	}
+	fmt.Fprintf(&b, " (%d model calls)\n", m.modelCalls)
+
+	historyLen := 0
+	if m.opts.Session != nil {
+		historyLen = len(m.opts.Session.History())
+	}
+	fmt.Fprintf(&b, "  Messages in history: %d", historyLen)
+	if m.modelCalls == 0 && historyLen > 0 {
+		b.WriteString(" (token count updates after next model call)")
+	}
+	if m.compactions > 0 {
+		fmt.Fprintf(&b, "\n  Compactions this session: %d", m.compactions)
+	}
+
+	return b.String()
+}
+
+func formatTokens(n int) string {
+	switch {
+	case n >= 1_000_000:
+		s := fmt.Sprintf("%.2f", float64(n)/1_000_000.0)
+		s = strings.TrimRight(strings.TrimRight(s, "0"), ".")
+
+		return s + "M"
+	case n >= 1_000:
+		s := fmt.Sprintf("%.1f", float64(n)/1_000.0)
+		s = strings.TrimSuffix(s, ".0")
+
+		return s + "k"
+	default:
+		return fmt.Sprintf("%d", n)
+	}
 }

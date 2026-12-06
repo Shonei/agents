@@ -105,7 +105,7 @@ func NewGate(cfg GateConfig) *Gate {
 	workDir := cfg.WorkDir
 	if workDir != "" {
 		if abs, err := filepath.Abs(workDir); err == nil {
-			workDir = abs
+			workDir = resolvePathWithSymlinks(abs)
 		}
 	}
 
@@ -253,17 +253,44 @@ func (g *Gate) isInsideWorkDir(req tool.ApprovalRequest) bool {
 		return false
 	}
 
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return false
+	abs := p
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(g.workDir, abs)
 	}
+	abs = filepath.Clean(abs)
 
-	rel, err := filepath.Rel(g.workDir, abs)
+	resolved := resolvePathWithSymlinks(abs)
+
+	rel, err := filepath.Rel(g.workDir, resolved)
 	if err != nil {
 		return false
 	}
 
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// resolvePathWithSymlinks evaluates symlinks on path, walking up to the nearest
+// existing ancestor when the leaf path does not yet exist (e.g. write_to_file).
+func resolvePathWithSymlinks(abs string) string {
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+
+	var tail []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{real}, tail...)
+
+			return filepath.Join(parts...)
+		}
+	}
 }
 
 func withSafetyReason(req tool.ApprovalRequest, reason string) tool.ApprovalRequest {

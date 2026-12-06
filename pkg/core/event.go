@@ -129,7 +129,9 @@ func (m *MultiSink) Emit(ctx context.Context, event Event) {
 // ChanSink delivers events into a buffered channel without blocking the runtime
 // when the consumer falls behind or the context is cancelled.
 type ChanSink struct {
-	ch chan Event
+	mu     sync.RWMutex
+	closed bool
+	ch     chan Event
 }
 
 // NewChanSink creates a ChanSink with the given buffer capacity.
@@ -146,15 +148,33 @@ func (c *ChanSink) Events() <-chan Event {
 	return c.ch
 }
 
-// Emit sends the event to the channel, respecting ctx cancellation.
+// Emit sends the event to the channel without blocking if the buffer is full,
+// the context is cancelled, or the sink has been closed.
 func (c *ChanSink) Emit(ctx context.Context, event Event) {
+	if ctx.Err() != nil {
+		return
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	if c.closed {
+		return
+	}
+
 	select {
 	case c.ch <- event:
-	case <-ctx.Done():
+	default:
 	}
 }
 
-// Close closes the underlying channel.
+// Close closes the underlying channel idempotently.
 func (c *ChanSink) Close() {
-	close(c.ch)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if !c.closed {
+		c.closed = true
+		close(c.ch)
+	}
 }

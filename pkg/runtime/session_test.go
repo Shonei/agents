@@ -215,3 +215,94 @@ func TestSessionNonCancellingSteer(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "checked X too", res.FinalMessage.Text())
 }
+
+func TestAfterModelSeesAppendedAssistantMessage(t *testing.T) {
+	prov := &mockProvider{
+		handler: func(_ context.Context, _ int, _ core.ModelRequest) (*core.ModelResponse, error) {
+			return &core.ModelResponse{
+				Message: core.NewTextMessage(core.RoleAssistant, "final reply"),
+			}, nil
+		},
+	}
+
+	var (
+		sess         *Session
+		savedHistory []core.Message
+		err          error
+	)
+
+	sess, err = NewSession(Config{
+		Provider: prov,
+		Middleware: []Middleware{
+			Hooks{
+				OnAfterModel: func(_ context.Context, _ *ModelCallContext) error {
+					savedHistory = sess.History()
+
+					return nil
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	_, err = sess.RunTurn(context.Background(), core.NewTextMessage(core.RoleUser, "hello"))
+	require.NoError(t, err)
+	require.Len(t, savedHistory, 2)
+	require.Equal(t, core.RoleAssistant, savedHistory[1].Role)
+	require.Equal(t, "final reply", savedHistory[1].Text())
+}
+
+func TestSessionTrySteer(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+
+	prov := &mockProvider{
+		handler: func(_ context.Context, call int, req core.ModelRequest) (*core.ModelResponse, error) {
+			if call == 1 {
+				started <- struct{}{}
+				<-release
+
+				return &core.ModelResponse{
+					Message: core.NewTextMessage(core.RoleAssistant, "first"),
+				}, nil
+			}
+			last := req.Messages[len(req.Messages)-1]
+
+			return &core.ModelResponse{
+				Message: core.NewTextMessage(core.RoleAssistant, "steered: "+last.Text()),
+			}, nil
+		},
+	}
+
+	sess, err := NewSession(Config{Provider: prov})
+	require.NoError(t, err)
+
+	// Idle session must reject TrySteer.
+	require.False(t, sess.TrySteer(core.NewTextMessage(core.RoleUser, "too early"), false))
+
+	done := make(chan *TurnResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		res, runErr := sess.RunTurn(context.Background(), core.NewTextMessage(core.RoleUser, "start"))
+		if runErr != nil {
+			errCh <- runErr
+
+			return
+		}
+		done <- res
+	}()
+
+	<-started
+	require.True(t, sess.TrySteer(core.NewTextMessage(core.RoleUser, "extra"), false))
+	close(release)
+
+	select {
+	case runErr := <-errCh:
+		require.NoError(t, runErr)
+	case res := <-done:
+		require.Equal(t, "steered: extra", res.FinalMessage.Text())
+	}
+
+	// Once idle again, TrySteer returns false.
+	require.False(t, sess.TrySteer(core.NewTextMessage(core.RoleUser, "too late"), false))
+}

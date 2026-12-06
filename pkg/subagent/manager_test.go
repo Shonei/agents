@@ -187,3 +187,63 @@ func TestOrchestratorSessionDrivesSubagentsViaTools(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "orchestration complete", res.FinalMessage.Text())
 }
+
+func TestSubagentProfileMiddlewareAndWaitOnStopped(t *testing.T) {
+	workerProv := &stubProvider{
+		fn: func(_ context.Context, _ core.ModelRequest) (*core.ModelResponse, error) {
+			return &core.ModelResponse{
+				Message: core.NewTextMessage(core.RoleAssistant, "done"),
+			}, nil
+		},
+	}
+
+	var (
+		mu       sync.Mutex
+		mwCalled bool
+	)
+
+	mgr := NewManager(ManagerConfig{
+		ParentSessionID: "orch_mw",
+		DefaultProvider: workerProv,
+	})
+	defer mgr.StopAll()
+
+	mgr.RegisterProfile(Profile{
+		Name: "audited",
+		Middleware: []runtime.Middleware{
+			runtime.Hooks{
+				OnBeforeModel: func(_ context.Context, _ *runtime.ModelCallContext) error {
+					mu.Lock()
+					mwCalled = true
+					mu.Unlock()
+
+					return nil
+				},
+			},
+		},
+	})
+
+	keepAlive := false
+	h, err := mgr.Spawn(context.Background(), SpawnSpec{
+		Profile:   "audited",
+		Prompt:    "check",
+		KeepAlive: &keepAlive,
+	})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	msg, err := mgr.Wait(ctx, h.ID)
+	require.NoError(t, err)
+	require.Equal(t, "done", msg.Content)
+
+	mu.Lock()
+	require.True(t, mwCalled, "profile middleware must run on spawned subagent")
+	mu.Unlock()
+
+	// Once the non-keepAlive worker has completed and inbox is drained, Wait must
+	// return ErrSubagentStopped instead of blocking until ctx timeout.
+	_, err = mgr.Wait(ctx, h.ID)
+	require.ErrorIs(t, err, ErrSubagentStopped)
+}

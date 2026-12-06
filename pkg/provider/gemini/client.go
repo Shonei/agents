@@ -1,26 +1,35 @@
 package gemini
 
 import (
-	"bufio"
-	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
+	"math"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
+
+	"google.golang.org/genai"
 
 	"github.com/Shonei/agents/pkg/core"
 	"github.com/Shonei/agents/pkg/provider"
 )
 
 const (
-	DefaultBaseURL   = "https://generativelanguage.googleapis.com"
-	DefaultMaxTokens = 8192
-	EnvAPIKey        = "GEMINI_API_KEY" //nolint:gosec
+	DefaultBaseURL        = "https://generativelanguage.googleapis.com"
+	DefaultVertexLocation = "global"
+	DefaultMaxTokens      = 8192
+
+	BackendGemini = "gemini"
+	BackendVertex = "vertex"
+
+	EnvAPIKey      = "GEMINI_API_KEY" //nolint:gosec
+	EnvProject     = "GOOGLE_CLOUD_PROJECT"
+	EnvLocation    = "GOOGLE_CLOUD_LOCATION"
+	EnvUseVertexAI = "GOOGLE_GENAI_USE_VERTEXAI"
 
 	ModelGemini4Neon   = "gemini-4-neon"
 	ModelGemini4Argon  = "gemini-4-argon"
@@ -34,10 +43,14 @@ const (
 	ThinkingLevelHigh    = "HIGH"
 )
 
-// Client is a context-aware, streaming-capable Gemini API provider.
+// Client is a context-aware, streaming-capable Gemini/Vertex AI provider backed
+// by google.golang.org/genai.
 type Client struct {
+	backend         string
 	baseURL         string
 	apiKey          string
+	project         string
+	location        string
 	model           string
 	maxTokens       int
 	temperature     *float64
@@ -45,12 +58,50 @@ type Client struct {
 	thinkingLevel   string
 	httpClient      *http.Client
 	maxRetries      int
+
+	mu        sync.Mutex
+	sdkClient *genai.Client
 }
 
-// Option configures a Gemini Client.
+// Option configures a Gemini/Vertex AI Client.
 type Option func(*Client)
 
-// WithBaseURL overrides the Gemini API base URL (useful for proxies/tests).
+// WithBackend selects the API backend: "gemini" (API key) or "vertex" (Vertex AI / ADC).
+func WithBackend(backend string) Option {
+	return func(c *Client) {
+		c.backend = NormalizeBackend(backend)
+	}
+}
+
+// WithVertexAI configures the client to use the Vertex AI backend with the
+// given GCP project and location (location defaults to "global" if empty).
+func WithVertexAI(project, location string) Option {
+	return func(c *Client) {
+		c.backend = BackendVertex
+		if strings.TrimSpace(project) != "" {
+			c.project = strings.TrimSpace(project)
+		}
+		if strings.TrimSpace(location) != "" {
+			c.location = strings.TrimSpace(location)
+		}
+	}
+}
+
+// WithProject sets the GCP project ID for Vertex AI.
+func WithProject(project string) Option {
+	return func(c *Client) {
+		c.project = strings.TrimSpace(project)
+	}
+}
+
+// WithLocation sets the GCP location/region for Vertex AI (e.g. "global", "us-central1").
+func WithLocation(location string) Option {
+	return func(c *Client) {
+		c.location = strings.TrimSpace(location)
+	}
+}
+
+// WithBaseURL overrides the API base URL (useful for proxies/tests).
 func WithBaseURL(baseURL string) Option {
 	return func(c *Client) {
 		c.baseURL = strings.TrimRight(baseURL, "/")
@@ -98,6 +149,8 @@ func WithThinking(level string) Option {
 }
 
 // WithHTTPClient sets a custom *http.Client.
+// Note: when using Vertex AI with a custom HTTPClient, that client is responsible
+// for authentication (useful for tests/proxies). Leave unset to use ADC.
 func WithHTTPClient(hc *http.Client) Option {
 	return func(c *Client) {
 		if hc != nil {
@@ -106,19 +159,30 @@ func WithHTTPClient(hc *http.Client) Option {
 	}
 }
 
-// New creates a new Gemini provider client.
+// New creates a new Gemini/Vertex AI provider client.
 func New(opts ...Option) *Client {
 	c := &Client{
-		baseURL:    DefaultBaseURL,
 		apiKey:     os.Getenv(EnvAPIKey),
+		project:    os.Getenv(EnvProject),
+		location:   firstNonEmpty(os.Getenv(EnvLocation), os.Getenv("GOOGLE_CLOUD_REGION")),
 		model:      DefaultModel,
 		maxTokens:  DefaultMaxTokens,
-		httpClient: &http.Client{Timeout: 5 * time.Minute},
 		maxRetries: 3,
+	}
+
+	if isEnvTrue(os.Getenv(EnvUseVertexAI)) {
+		c.backend = BackendVertex
 	}
 
 	for _, opt := range opts {
 		opt(c)
+	}
+
+	if c.backend == "" {
+		c.backend = BackendGemini
+	}
+	if c.backend == BackendVertex && c.location == "" {
+		c.location = DefaultVertexLocation
 	}
 
 	return c
@@ -126,9 +190,13 @@ func New(opts ...Option) *Client {
 
 var _ provider.Provider = (*Client)(nil)
 
-// Name returns "gemini".
+// Name returns "vertex" when configured for Vertex AI, or "gemini" otherwise.
 func (c *Client) Name() string {
-	return "gemini"
+	if c.backend == BackendVertex {
+		return BackendVertex
+	}
+
+	return BackendGemini
 }
 
 // Model returns the configured default model.
@@ -136,80 +204,111 @@ func (c *Client) Model() string {
 	return c.model
 }
 
-// Generate sends a non-streaming generateContent request.
+// Backend returns the active backend ("gemini" or "vertex").
+func (c *Client) Backend() string {
+	return c.backend
+}
+
+// Generate sends a non-streaming GenerateContent request.
 func (c *Client) Generate(ctx context.Context, req core.ModelRequest) (*core.ModelResponse, error) {
-	if c.apiKey == "" {
-		return nil, fmt.Errorf("gemini api key is required (set %s or use WithAPIKey)", EnvAPIKey)
-	}
-
-	model := c.resolveModel(req)
-	wireReq := c.convertRequest(req)
-
-	bodyBytes, err := json.Marshal(wireReq)
-	if err != nil {
-		return nil, fmt.Errorf("marshal gemini request: %w", err)
-	}
-
-	endpoint := fmt.Sprintf("%s/v1beta/models/%s:generateContent", c.baseURL, model)
-	respBytes, err := c.doWithRetry(ctx, endpoint, bodyBytes)
+	cli, err := c.getSDKClient(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	var wireResp generateContentResponse
-	if err := json.Unmarshal(respBytes, &wireResp); err != nil {
-		return nil, fmt.Errorf("decode gemini response: %w", err)
+	model := c.resolveModel(req)
+	contents, genCfg := c.convertRequest(req)
+
+	resp, err := cli.Models.GenerateContent(ctx, model, contents, genCfg)
+	if err != nil {
+		return nil, fmt.Errorf("%s generate failed: %w", c.Name(), err)
 	}
 
-	return c.convertResponse(model, wireResp)
+	return c.convertResponse(model, resp)
 }
 
-// Stream sends a streaming SSE request to :streamGenerateContent?alt=sse.
+// Stream sends a streaming GenerateContentStream request.
 func (c *Client) Stream(ctx context.Context, req core.ModelRequest) (<-chan core.StreamEvent, error) {
-	if c.apiKey == "" {
-		return nil, fmt.Errorf("gemini api key is required (set %s or use WithAPIKey)", EnvAPIKey)
+	cli, err := c.getSDKClient(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	model := c.resolveModel(req)
-	wireReq := c.convertRequest(req)
-
-	bodyBytes, err := json.Marshal(wireReq)
-	if err != nil {
-		return nil, fmt.Errorf("marshal gemini request: %w", err)
-	}
-
-	endpoint := fmt.Sprintf("%s/v1beta/models/%s:streamGenerateContent?alt=sse", c.baseURL, model)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, fmt.Errorf("build gemini stream request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("x-goog-api-key", c.apiKey)
-
-	resp, err := c.httpClient.Do(httpReq) // #nosec G704 - baseURL is explicitly configured by caller
-	if err != nil {
-		return nil, fmt.Errorf("gemini stream request failed: %w", err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		_ = resp.Body.Close()
-
-		return nil, fmt.Errorf("gemini stream HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
-	}
+	contents, genCfg := c.convertRequest(req)
 
 	ch := make(chan core.StreamEvent, 32)
-	go c.consumeSSE(ctx, resp.Body, model, ch)
+	go c.consumeStream(ctx, cli, model, contents, genCfg, ch)
 
 	return ch, nil
 }
 
-func (c *Client) consumeSSE(ctx context.Context, body io.ReadCloser, model string, ch chan<- core.StreamEvent) {
-	defer close(ch)
-	defer func() { _ = body.Close() }()
+func (c *Client) getSDKClient(ctx context.Context) (*genai.Client, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
-	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	if c.sdkClient != nil {
+		return c.sdkClient, nil
+	}
+
+	timeout := 5 * time.Minute
+	attempts := int32(c.maxRetries + 1) // #nosec G115 - maxRetries is a small non-negative constant
+	httpOpts := genai.HTTPOptions{
+		Timeout: &timeout,
+		RetryOptions: &genai.HTTPRetryOptions{
+			Attempts: &attempts,
+		},
+	}
+	if c.baseURL != "" {
+		httpOpts.BaseURL = c.baseURL
+	}
+
+	cfg := &genai.ClientConfig{
+		HTTPClient:  c.httpClient,
+		HTTPOptions: httpOpts,
+	}
+
+	switch c.backend {
+	case BackendVertex:
+		if c.project == "" {
+			return nil, fmt.Errorf("vertex ai project is required (set %s or use WithVertexAI/WithProject)", EnvProject)
+		}
+		cfg.Backend = genai.BackendVertexAI
+		cfg.Project = c.project
+		cfg.Location = c.location
+		if cfg.Location == "" {
+			cfg.Location = DefaultVertexLocation
+		}
+
+	default:
+		if c.apiKey == "" {
+			return nil, fmt.Errorf("gemini api key is required (set %s or use WithAPIKey)", EnvAPIKey)
+		}
+		cfg.Backend = genai.BackendGeminiAPI
+		cfg.APIKey = c.apiKey
+		if cfg.HTTPOptions.APIVersion == "" {
+			cfg.HTTPOptions.APIVersion = "v1beta"
+		}
+	}
+
+	cli, err := genai.NewClient(context.WithoutCancel(ctx), cfg)
+	if err != nil {
+		return nil, fmt.Errorf("create %s genai client: %w", c.Name(), err)
+	}
+	c.sdkClient = cli
+
+	return cli, nil
+}
+
+func (c *Client) consumeStream(
+	ctx context.Context,
+	cli *genai.Client,
+	model string,
+	contents []*genai.Content,
+	genCfg *genai.GenerateContentConfig,
+	ch chan<- core.StreamEvent,
+) {
+	defer close(ch)
 
 	var (
 		blocks       []core.ContentBlock
@@ -218,7 +317,7 @@ func (c *Client) consumeSSE(ctx context.Context, body io.ReadCloser, model strin
 		usage        core.Usage
 		stopReason   string
 		funcCallIdx  int
-		lastMetadata *groundingMetadata
+		lastMetadata *genai.GroundingMetadata
 	)
 
 	flushText := func() {
@@ -241,54 +340,53 @@ func (c *Client) consumeSSE(ctx context.Context, body io.ReadCloser, model strin
 		}
 	}
 
-	for scanner.Scan() {
-		if ctx.Err() != nil {
-			sendEvent(ctx, ch, core.StreamEvent{Type: core.StreamEventError, Err: ctx.Err()})
+	for chunk, err := range cli.Models.GenerateContentStream(ctx, model, contents, genCfg) {
+		if err != nil {
+			if ctx.Err() != nil {
+				sendEvent(ctx, ch, core.StreamEvent{Type: core.StreamEventError, Err: ctx.Err()})
 
-			return
-		}
-
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
-			continue
-		}
-
-		var chunk generateContentResponse
-		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+				return
+			}
 			sendEvent(ctx, ch, core.StreamEvent{
 				Type: core.StreamEventError,
-				Err:  fmt.Errorf("decode gemini sse chunk: %w", err),
+				Err:  fmt.Errorf("%s stream failed: %w", c.Name(), err),
 			})
 
 			return
 		}
 
+		if chunk == nil {
+			continue
+		}
+
 		if chunk.UsageMetadata != nil {
 			usage = core.Usage{
-				InputTokens:  chunk.UsageMetadata.PromptTokenCount,
-				OutputTokens: chunk.UsageMetadata.CandidatesTokenCount,
-				CachedTokens: chunk.UsageMetadata.CachedContentTokenCount,
+				InputTokens:  int(chunk.UsageMetadata.PromptTokenCount),
+				OutputTokens: int(chunk.UsageMetadata.CandidatesTokenCount),
+				CachedTokens: int(chunk.UsageMetadata.CachedContentTokenCount),
 			}
 		}
 
-		if len(chunk.Candidates) == 0 {
+		if len(chunk.Candidates) == 0 || chunk.Candidates[0] == nil {
 			continue
 		}
 
 		cand := chunk.Candidates[0]
 		if cand.FinishReason != "" {
-			stopReason = cand.FinishReason
+			stopReason = string(cand.FinishReason)
 		}
 		if cand.GroundingMetadata != nil {
 			lastMetadata = cand.GroundingMetadata
 		}
+		if cand.Content == nil {
+			continue
+		}
 
 		for _, part := range cand.Content.Parts {
+			if part == nil {
+				continue
+			}
+
 			switch {
 			case part.Thought:
 				thinkingBuf.WriteString(part.Text)
@@ -317,7 +415,7 @@ func (c *Client) consumeSSE(ctx context.Context, body io.ReadCloser, model strin
 						ID:               fmt.Sprintf("call_%s_%d", part.FunctionCall.Name, funcCallIdx),
 						Name:             part.FunctionCall.Name,
 						Input:            argsBytes,
-						ThoughtSignature: part.ThoughtSignature,
+						ThoughtSignature: encodeBytes(part.ThoughtSignature),
 					},
 				})
 			case part.InlineData != nil:
@@ -326,21 +424,16 @@ func (c *Client) consumeSSE(ctx context.Context, body io.ReadCloser, model strin
 				blocks = append(blocks, core.ContentBlock{
 					Type: core.ContentTypeImage,
 					Blob: &core.Blob{
-						MimeType: part.InlineData.MimeType,
-						Data:     part.InlineData.Data,
+						MimeType: part.InlineData.MIMEType,
+						Data:     encodeBytes(part.InlineData.Data),
 					},
 				})
 			}
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
-		if ctx.Err() != nil {
-			sendEvent(ctx, ch, core.StreamEvent{Type: core.StreamEventError, Err: ctx.Err()})
-
-			return
-		}
-		sendEvent(ctx, ch, core.StreamEvent{Type: core.StreamEventError, Err: fmt.Errorf("read gemini stream: %w", err)})
+	if ctx.Err() != nil {
+		sendEvent(ctx, ch, core.StreamEvent{Type: core.StreamEventError, Err: ctx.Err()})
 
 		return
 	}
@@ -366,61 +459,6 @@ func (c *Client) consumeSSE(ctx context.Context, body io.ReadCloser, model strin
 	})
 }
 
-func (c *Client) doWithRetry(ctx context.Context, endpoint string, body []byte) ([]byte, error) {
-	var lastErr error
-
-	for attempt := 0; attempt <= c.maxRetries; attempt++ {
-		if attempt > 0 {
-			backoff := time.Duration(1<<uint(attempt-1)) * 500 * time.Millisecond
-			timer := time.NewTimer(backoff)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-
-				return nil, ctx.Err()
-			case <-timer.C:
-			}
-		}
-
-		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-		if err != nil {
-			return nil, fmt.Errorf("build gemini request: %w", err)
-		}
-		httpReq.Header.Set("Content-Type", "application/json")
-		httpReq.Header.Set("x-goog-api-key", c.apiKey)
-
-		resp, err := c.httpClient.Do(httpReq) // #nosec G704 - baseURL is explicitly configured by caller
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			lastErr = err
-
-			continue
-		}
-
-		respBytes, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-
-		if readErr != nil {
-			lastErr = readErr
-
-			continue
-		}
-
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return respBytes, nil
-		}
-
-		lastErr = fmt.Errorf("gemini HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
-		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
-			return nil, lastErr
-		}
-	}
-
-	return nil, lastErr
-}
-
 func (c *Client) resolveModel(req core.ModelRequest) string {
 	if req.Model != "" {
 		return req.Model
@@ -429,7 +467,7 @@ func (c *Client) resolveModel(req core.ModelRequest) string {
 	return c.model
 }
 
-func (c *Client) convertRequest(req core.ModelRequest) *generateContentRequest {
+func (c *Client) convertRequest(req core.ModelRequest) ([]*genai.Content, *genai.GenerateContentConfig) {
 	maxTokens := c.maxTokens
 	if req.MaxTokens > 0 {
 		maxTokens = req.MaxTokens
@@ -437,52 +475,53 @@ func (c *Client) convertRequest(req core.ModelRequest) *generateContentRequest {
 	if maxTokens <= 0 {
 		maxTokens = DefaultMaxTokens
 	}
+	if maxTokens > math.MaxInt32 {
+		maxTokens = math.MaxInt32
+	}
 
-	genCfg := &generationConfig{
-		MaxOutputTokens: maxTokens,
+	genCfg := &genai.GenerateContentConfig{
+		MaxOutputTokens: int32(maxTokens), // #nosec G115 - clamped to math.MaxInt32 above
 	}
 
 	if req.Temperature != nil {
-		genCfg.Temperature = req.Temperature
+		t := float32(*req.Temperature)
+		genCfg.Temperature = &t
 	} else if c.temperature != nil {
-		genCfg.Temperature = c.temperature
+		t := float32(*c.temperature)
+		genCfg.Temperature = &t
 	}
 
 	if c.thinkingEnabled {
-		genCfg.ThinkingConfig = &thinkingConfig{
+		genCfg.ThinkingConfig = &genai.ThinkingConfig{
 			IncludeThoughts: true,
-			ThinkingLevel:   c.thinkingLevel,
+			ThinkingLevel:   genai.ThinkingLevel(c.thinkingLevel),
 		}
-	}
-
-	out := &generateContentRequest{
-		Contents:         make([]content, 0, len(req.Messages)),
-		GenerationConfig: genCfg,
 	}
 
 	if req.System != "" {
-		out.SystemInstruction = &content{
-			Parts: []part{{Text: req.System}},
+		genCfg.SystemInstruction = &genai.Content{
+			Parts: []*genai.Part{genai.NewPartFromText(req.System)},
 		}
 	}
 
+	contents := make([]*genai.Content, 0, len(req.Messages))
 	for _, msg := range req.Messages {
-		role := "user"
+		role := genai.RoleUser
 		if msg.Role == core.RoleAssistant {
-			role = "model"
+			role = genai.RoleModel
 		}
 
-		parts := make([]part, 0, len(msg.Blocks))
+		parts := make([]*genai.Part, 0, len(msg.Blocks))
 		for _, blk := range msg.Blocks {
 			switch blk.Type {
 			case core.ContentTypeText:
-				parts = append(parts, part{Text: blk.Text})
+				parts = append(parts, genai.NewPartFromText(blk.Text))
 			case core.ContentTypeImage:
 				if blk.Blob != nil {
-					parts = append(parts, part{
-						InlineData: &inlineBlob{
-							MimeType: blk.Blob.MimeType,
-							Data:     blk.Blob.Data,
+					parts = append(parts, &genai.Part{
+						InlineData: &genai.Blob{
+							MIMEType: blk.Blob.MimeType,
+							Data:     decodeBytes(blk.Blob.Data),
 						},
 					})
 				}
@@ -494,12 +533,12 @@ func (c *Client) convertRequest(req core.ModelRequest) *generateContentRequest {
 				if len(blk.ToolUse.Input) > 0 {
 					_ = json.Unmarshal(blk.ToolUse.Input, &args)
 				}
-				parts = append(parts, part{
-					FunctionCall: &functionCall{
+				parts = append(parts, &genai.Part{
+					FunctionCall: &genai.FunctionCall{
 						Name: blk.ToolUse.Name,
 						Args: args,
 					},
-					ThoughtSignature: blk.ToolUse.ThoughtSignature,
+					ThoughtSignature: decodeBytes(blk.ToolUse.ThoughtSignature),
 				})
 			case core.ContentTypeToolResult:
 				if blk.ToolResult == nil {
@@ -517,8 +556,8 @@ func (c *Client) convertRequest(req core.ModelRequest) *generateContentRequest {
 				if name == "" {
 					name = blk.ToolResult.ToolUseID
 				}
-				parts = append(parts, part{
-					FunctionResponse: &functionResponse{
+				parts = append(parts, &genai.Part{
+					FunctionResponse: &genai.FunctionResponse{
 						Name:     name,
 						Response: responseMap,
 					},
@@ -527,71 +566,80 @@ func (c *Client) convertRequest(req core.ModelRequest) *generateContentRequest {
 		}
 
 		if len(parts) > 0 {
-			out.Contents = append(out.Contents, content{Role: role, Parts: parts})
+			contents = append(contents, &genai.Content{Role: role, Parts: parts})
 		}
 	}
 
 	if len(req.Tools) > 0 {
-		decls := make([]functionDeclaration, 0, len(req.Tools))
+		decls := make([]*genai.FunctionDeclaration, 0, len(req.Tools))
 		for _, t := range req.Tools {
-			decls = append(decls, functionDeclaration{
-				Name:        t.Name,
-				Description: t.Description,
-				Parameters:  t.InputSchema,
+			decls = append(decls, &genai.FunctionDeclaration{
+				Name:                 t.Name,
+				Description:          t.Description,
+				ParametersJsonSchema: t.InputSchema,
 			})
 		}
-		out.Tools = append(out.Tools, wireTool{FunctionDeclarations: decls})
+		genCfg.Tools = append(genCfg.Tools, &genai.Tool{FunctionDeclarations: decls})
 	}
 
 	hasServerTools := false
 	for _, st := range req.ServerTools {
 		switch st.Name {
 		case core.ServerToolGoogleSearch:
-			out.Tools = append(out.Tools, wireTool{GoogleSearch: &struct{}{}})
+			genCfg.Tools = append(genCfg.Tools, &genai.Tool{GoogleSearch: &genai.GoogleSearch{}})
 			hasServerTools = true
 		case core.ServerToolURLContext:
-			out.Tools = append(out.Tools, wireTool{URLContext: &struct{}{}})
+			genCfg.Tools = append(genCfg.Tools, &genai.Tool{URLContext: &genai.URLContext{}})
 			hasServerTools = true
 		}
 	}
 
 	if hasServerTools {
 		include := true
-		out.ToolConfig = &toolConfig{IncludeServerSideToolInvocations: &include}
+		genCfg.ToolConfig = &genai.ToolConfig{IncludeServerSideToolInvocations: &include}
 	}
 
 	if req.ToolChoice != nil && len(req.Tools) > 0 {
-		if out.ToolConfig == nil {
-			out.ToolConfig = &toolConfig{}
+		if genCfg.ToolConfig == nil {
+			genCfg.ToolConfig = &genai.ToolConfig{}
 		}
-		cfg := &functionCallingConfig{}
+		cfg := &genai.FunctionCallingConfig{}
 		switch req.ToolChoice.Type {
 		case "auto":
-			cfg.Mode = "AUTO"
+			cfg.Mode = genai.FunctionCallingConfigModeAuto
 		case "any":
-			cfg.Mode = "ANY"
+			cfg.Mode = genai.FunctionCallingConfigModeAny
 		case "none":
-			cfg.Mode = "NONE"
+			cfg.Mode = genai.FunctionCallingConfigModeNone
 		case "tool":
-			cfg.Mode = "ANY"
+			cfg.Mode = genai.FunctionCallingConfigModeAny
 			cfg.AllowedFunctionNames = []string{req.ToolChoice.Name}
 		}
-		out.ToolConfig.FunctionCallingConfig = cfg
+		genCfg.ToolConfig.FunctionCallingConfig = cfg
 	}
 
-	return out
+	return contents, genCfg
 }
 
-func (c *Client) convertResponse(model string, resp generateContentResponse) (*core.ModelResponse, error) {
-	if len(resp.Candidates) == 0 {
-		return nil, errors.New("gemini returned no candidates")
+func (c *Client) convertResponse(model string, resp *genai.GenerateContentResponse) (*core.ModelResponse, error) {
+	if resp == nil || len(resp.Candidates) == 0 || resp.Candidates[0] == nil {
+		return nil, fmt.Errorf("%s returned no candidates", c.Name())
 	}
 
 	cand := resp.Candidates[0]
-	blocks := make([]core.ContentBlock, 0, len(cand.Content.Parts))
+	var parts []*genai.Part
+	if cand.Content != nil {
+		parts = cand.Content.Parts
+	}
+
+	blocks := make([]core.ContentBlock, 0, len(parts))
 	funcIdx := 0
 
-	for _, p := range cand.Content.Parts {
+	for _, p := range parts {
+		if p == nil {
+			continue
+		}
+
 		switch {
 		case p.Thought:
 			blocks = append(blocks, core.ContentBlock{
@@ -615,15 +663,15 @@ func (c *Client) convertResponse(model string, resp generateContentResponse) (*c
 					ID:               fmt.Sprintf("call_%s_%d", p.FunctionCall.Name, funcIdx),
 					Name:             p.FunctionCall.Name,
 					Input:            argsBytes,
-					ThoughtSignature: p.ThoughtSignature,
+					ThoughtSignature: encodeBytes(p.ThoughtSignature),
 				},
 			})
 		case p.InlineData != nil:
 			blocks = append(blocks, core.ContentBlock{
 				Type: core.ContentTypeImage,
 				Blob: &core.Blob{
-					MimeType: p.InlineData.MimeType,
-					Data:     p.InlineData.Data,
+					MimeType: p.InlineData.MIMEType,
+					Data:     encodeBytes(p.InlineData.Data),
 				},
 			})
 		}
@@ -639,9 +687,9 @@ func (c *Client) convertResponse(model string, resp generateContentResponse) (*c
 	var usage core.Usage
 	if resp.UsageMetadata != nil {
 		usage = core.Usage{
-			InputTokens:  resp.UsageMetadata.PromptTokenCount,
-			OutputTokens: resp.UsageMetadata.CandidatesTokenCount,
-			CachedTokens: resp.UsageMetadata.CachedContentTokenCount,
+			InputTokens:  int(resp.UsageMetadata.PromptTokenCount),
+			OutputTokens: int(resp.UsageMetadata.CandidatesTokenCount),
+			CachedTokens: int(resp.UsageMetadata.CachedContentTokenCount),
 		}
 	}
 
@@ -649,11 +697,11 @@ func (c *Client) convertResponse(model string, resp generateContentResponse) (*c
 		Model:      model,
 		Message:    core.Message{Role: core.RoleAssistant, Blocks: blocks},
 		Usage:      usage,
-		StopReason: cand.FinishReason,
+		StopReason: string(cand.FinishReason),
 	}, nil
 }
 
-func convertGrounding(gm *groundingMetadata) *core.GroundingMetadata {
+func convertGrounding(gm *genai.GroundingMetadata) *core.GroundingMetadata {
 	if gm == nil {
 		return nil
 	}
@@ -663,7 +711,7 @@ func convertGrounding(gm *groundingMetadata) *core.GroundingMetadata {
 	}
 
 	for _, chunk := range gm.GroundingChunks {
-		if chunk.Web != nil && chunk.Web.URI != "" {
+		if chunk != nil && chunk.Web != nil && chunk.Web.URI != "" {
 			out.Sources = append(out.Sources, core.GroundingSource{
 				Title: chunk.Web.Title,
 				URI:   chunk.Web.URI,
@@ -687,103 +735,55 @@ func sendEvent(ctx context.Context, ch chan<- core.StreamEvent, ev core.StreamEv
 	}
 }
 
-// --- Wire types ---
-
-type generateContentRequest struct {
-	Contents          []content         `json:"contents"`
-	SystemInstruction *content          `json:"systemInstruction,omitempty"`
-	Tools             []wireTool        `json:"tools,omitempty"`
-	ToolConfig        *toolConfig       `json:"toolConfig,omitempty"`
-	GenerationConfig  *generationConfig `json:"generationConfig,omitempty"`
+// NormalizeBackend maps supported backend names and aliases to BackendGemini or
+// BackendVertex, returning "" if unrecognized.
+func NormalizeBackend(b string) string {
+	switch strings.ToLower(strings.TrimSpace(b)) {
+	case "vertex", "vertexai", "vertex_ai", "vertex-ai":
+		return BackendVertex
+	case "gemini", "gemini_api", "gemini-api":
+		return BackendGemini
+	default:
+		return ""
+	}
 }
 
-type content struct {
-	Role  string `json:"role,omitempty"`
-	Parts []part `json:"parts"`
+func encodeBytes(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+
+	return base64.StdEncoding.EncodeToString(b)
 }
 
-type part struct {
-	Text             string            `json:"text,omitempty"`
-	Thought          bool              `json:"thought,omitempty"`
-	ThoughtSignature string            `json:"thoughtSignature,omitempty"`
-	InlineData       *inlineBlob       `json:"inlineData,omitempty"`
-	FunctionCall     *functionCall     `json:"functionCall,omitempty"`
-	FunctionResponse *functionResponse `json:"functionResponse,omitempty"`
+func decodeBytes(s string) []byte {
+	if s == "" {
+		return nil
+	}
+
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return []byte(s)
+	}
+
+	return b
 }
 
-type inlineBlob struct {
-	MimeType string `json:"mimeType"`
-	Data     string `json:"data"`
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+
+	return ""
 }
 
-type functionCall struct {
-	Name string         `json:"name"`
-	Args map[string]any `json:"args,omitempty"`
-}
-
-type functionResponse struct {
-	Name     string         `json:"name"`
-	Response map[string]any `json:"response"`
-}
-
-type wireTool struct {
-	FunctionDeclarations []functionDeclaration `json:"functionDeclarations,omitempty"`
-	GoogleSearch         *struct{}             `json:"googleSearch,omitempty"`
-	URLContext           *struct{}             `json:"urlContext,omitempty"`
-}
-
-type functionDeclaration struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description,omitempty"`
-	Parameters  map[string]any `json:"parameters,omitempty"`
-}
-
-type toolConfig struct {
-	FunctionCallingConfig            *functionCallingConfig `json:"functionCallingConfig,omitempty"`
-	IncludeServerSideToolInvocations *bool                  `json:"includeServerSideToolInvocations,omitempty"`
-}
-
-type functionCallingConfig struct {
-	Mode                 string   `json:"mode,omitempty"`
-	AllowedFunctionNames []string `json:"allowedFunctionNames,omitempty"`
-}
-
-type generationConfig struct {
-	MaxOutputTokens int             `json:"maxOutputTokens,omitempty"`
-	Temperature     *float64        `json:"temperature,omitempty"`
-	ThinkingConfig  *thinkingConfig `json:"thinkingConfig,omitempty"`
-}
-
-type thinkingConfig struct {
-	IncludeThoughts bool   `json:"includeThoughts"`
-	ThinkingLevel   string `json:"thinkingLevel,omitempty"`
-}
-
-type generateContentResponse struct {
-	Candidates    []candidate    `json:"candidates"`
-	UsageMetadata *usageMetadata `json:"usageMetadata,omitempty"`
-}
-
-type candidate struct {
-	Content           content            `json:"content"`
-	FinishReason      string             `json:"finishReason,omitempty"`
-	GroundingMetadata *groundingMetadata `json:"groundingMetadata,omitempty"`
-}
-
-type groundingMetadata struct {
-	WebSearchQueries []string         `json:"webSearchQueries,omitempty"`
-	GroundingChunks  []groundingChunk `json:"groundingChunks,omitempty"`
-}
-
-type groundingChunk struct {
-	Web *struct {
-		URI   string `json:"uri"`
-		Title string `json:"title"`
-	} `json:"web,omitempty"`
-}
-
-type usageMetadata struct {
-	PromptTokenCount        int `json:"promptTokenCount"`
-	CandidatesTokenCount    int `json:"candidatesTokenCount"`
-	CachedContentTokenCount int `json:"cachedContentTokenCount"`
+func isEnvTrue(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
 }

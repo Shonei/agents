@@ -73,7 +73,7 @@ func (c *Compaction) beforeModel(ctx context.Context, mctx *runtime.ModelCallCon
 
 	var transcript strings.Builder
 	for _, m := range evicted {
-		fmt.Fprintf(&transcript, "[%s]: %s\n", m.Role, m.Text())
+		formatMessageForCompaction(&transcript, m)
 	}
 
 	resp, err := c.cfg.Summarizer.Generate(ctx, core.ModelRequest{
@@ -94,14 +94,27 @@ func (c *Compaction) beforeModel(ctx context.Context, mctx *runtime.ModelCallCon
 		return nil
 	}
 
-	summaryMsg := core.NewTextMessage(
-		core.RoleUser,
-		"[Compacted conversation summary]\n"+strings.TrimSpace(resp.Message.Text()),
-	)
+	summaryText := "[Compacted conversation summary]\n" + strings.TrimSpace(resp.Message.Text())
 
-	compacted := make([]core.Message, 0, 1+len(tail))
-	compacted = append(compacted, summaryMsg)
-	compacted = append(compacted, tail...)
+	var compacted []core.Message
+	if len(tail) > 0 && tail[0].Role == core.RoleUser {
+		// Merge into the leading user message to avoid consecutive RoleUser messages.
+		merged := tail[0]
+		merged.Blocks = make([]core.ContentBlock, 0, 1+len(tail[0].Blocks))
+		merged.Blocks = append(merged.Blocks, core.ContentBlock{
+			Type: core.ContentTypeText,
+			Text: summaryText + "\n\n",
+		})
+		merged.Blocks = append(merged.Blocks, tail[0].Blocks...)
+
+		compacted = make([]core.Message, 0, len(tail))
+		compacted = append(compacted, merged)
+		compacted = append(compacted, tail[1:]...)
+	} else {
+		compacted = make([]core.Message, 0, 1+len(tail))
+		compacted = append(compacted, core.NewTextMessage(core.RoleUser, summaryText))
+		compacted = append(compacted, tail...)
+	}
 
 	mctx.SetHistory(compacted)
 
@@ -119,6 +132,40 @@ func (c *Compaction) beforeModel(ctx context.Context, mctx *runtime.ModelCallCon
 	}
 
 	return nil
+}
+
+const maxCompactionBlockChars = 2000
+
+func formatMessageForCompaction(b *strings.Builder, m core.Message) {
+	for _, blk := range m.Blocks {
+		switch blk.Type {
+		case core.ContentTypeText:
+			if blk.Text != "" {
+				fmt.Fprintf(b, "[%s]: %s\n", m.Role, blk.Text)
+			}
+		case core.ContentTypeToolUse:
+			if blk.ToolUse != nil {
+				fmt.Fprintf(b, "[%s tool_use %s]: %s\n", m.Role, blk.ToolUse.Name, truncateStr(string(blk.ToolUse.Input), maxCompactionBlockChars))
+			}
+		case core.ContentTypeToolResult:
+			if blk.ToolResult != nil {
+				status := "ok"
+				if blk.ToolResult.IsError {
+					status = "error"
+				}
+				fmt.Fprintf(b, "[tool_result %s (%s)]: %s\n", blk.ToolResult.Name, status, truncateStr(blk.ToolResult.Content, maxCompactionBlockChars))
+			}
+		}
+	}
+}
+
+func truncateStr(s string, maxChars int) string {
+	runes := []rune(s)
+	if len(runes) <= maxChars {
+		return s
+	}
+
+	return string(runes[:maxChars]) + "...(truncated)"
 }
 
 func hasToolResult(m core.Message) bool {

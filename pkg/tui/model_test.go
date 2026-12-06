@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Shonei/agents/pkg/approval"
+	"github.com/Shonei/agents/pkg/core"
 	"github.com/Shonei/agents/pkg/runtime"
 	"github.com/Shonei/agents/pkg/store"
 	"github.com/Shonei/agents/pkg/subagent"
@@ -105,4 +106,73 @@ func TestTUIAgentSwitchingAndAutocomplete(t *testing.T) {
 	require.False(t, m.pickingAgent)
 	require.Equal(t, "pr-reviewer", switchedTo)
 	require.Equal(t, "pr-reviewer", m.opts.AgentName)
+}
+
+func TestTUIContextIndicatorAndCommand(t *testing.T) {
+	m := New(Options{
+		AgentName:        "coder",
+		ModelName:        "test-model",
+		MaxContextTokens: 120000,
+		WorkDir:          t.TempDir(),
+		Meta:             store.SessionMeta{ID: "sess_ctx"},
+		Agents: []AgentOption{
+			{Name: "coder", Model: "test-model", MaxContextTokens: 120000},
+			{Name: "lite", Model: "lite-model", MaxContextTokens: 64000},
+		},
+		SwitchAgent: func(name string) (*runtime.Session, *subagent.Manager, store.SessionMeta, string, error) {
+			return nil, nil, store.SessionMeta{ID: "sess_lite", Agent: name}, "lite-model", nil
+		},
+	})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+
+	// Initial status bar shows 0/120k.
+	require.Contains(t, m.View(), "ctx: 0/120k (0%)")
+
+	// Simulate two model completions and a compaction.
+	m.handleSDKEvent(core.Event{
+		Type: core.EventMessageCompleted,
+		Usage: &core.Usage{
+			InputTokens:  12000,
+			OutputTokens: 1500,
+		},
+	})
+	m.handleSDKEvent(core.Event{
+		Type: core.EventCompacted,
+	})
+	m.handleSDKEvent(core.Event{
+		Type: core.EventMessageCompleted,
+		Usage: &core.Usage{
+			InputTokens:  24300,
+			OutputTokens: 900,
+			CachedTokens: 4000,
+		},
+	})
+
+	require.Contains(t, m.View(), "ctx: 24.3k/120k (20%)")
+
+	// Tab autocomplete for `/con` -> `/context`.
+	require.Equal(t, "/context", m.autocompleteSlash("/con"))
+
+	// `/context` prints current window, session totals, and compaction count.
+	m.handleSlashCommand("/context")
+	vp := m.viewport.View()
+	require.Contains(t, vp, "24.3k / 120k tokens (20%)")
+	require.Contains(t, vp, "cached: 4k")
+	require.Contains(t, vp, "in=36.3k, out=2.4k")
+	require.Contains(t, vp, "2 model calls")
+	require.Contains(t, vp, "Compactions this session: 1")
+
+	// Switching agent resets context stats and updates MaxContextTokens.
+	m.handleSlashCommand("/agent lite")
+	require.Equal(t, 64000, m.opts.MaxContextTokens)
+	require.Contains(t, m.View(), "ctx: 0/64k (0%)")
+}
+
+func TestFormatTokens(t *testing.T) {
+	require.Equal(t, "0", formatTokens(0))
+	require.Equal(t, "850", formatTokens(850))
+	require.Equal(t, "1k", formatTokens(1000))
+	require.Equal(t, "24.3k", formatTokens(24300))
+	require.Equal(t, "120k", formatTokens(120000))
+	require.Equal(t, "1.5M", formatTokens(1500000))
 }

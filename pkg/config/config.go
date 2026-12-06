@@ -28,6 +28,9 @@ type ProviderConfig struct {
 	APIKey    string `yaml:"api_key,omitempty"`
 	APIKeyEnv string `yaml:"api_key_env,omitempty"`
 	BaseURL   string `yaml:"base_url,omitempty"`
+	Backend   string `yaml:"backend,omitempty"`
+	Project   string `yaml:"project,omitempty"`
+	Location  string `yaml:"location,omitempty"`
 }
 
 // SafetyConfig configures the fast classifier model used by `auto` approval mode.
@@ -99,6 +102,7 @@ func Default() *Config {
 		SkillsDir:    skillsDir,
 		Providers: map[string]ProviderConfig{
 			"gemini":     {APIKeyEnv: gemini.EnvAPIKey},
+			"vertex":     {Backend: gemini.BackendVertex, Location: gemini.DefaultVertexLocation},
 			"openrouter": {APIKeyEnv: openrouter.EnvAPIKey},
 		},
 		SafetyClassifier: SafetyConfig{
@@ -236,9 +240,28 @@ func (c *Config) BuildProvider(ac AgentConfig) (provider.Provider, error) {
 	apiKey := resolveAPIKey(provName, pc)
 
 	switch provName {
-	case "gemini":
+	case "gemini", "vertex":
 		var opts []gemini.Option
-		if apiKey != "" {
+
+		normalizedBackend := gemini.NormalizeBackend(pc.Backend)
+		if pc.Backend != "" && normalizedBackend == "" {
+			return nil, fmt.Errorf("unknown gemini backend %q (expected %q or %q)", pc.Backend, gemini.BackendGemini, gemini.BackendVertex)
+		}
+
+		isVertex := provName == "vertex" || normalizedBackend == gemini.BackendVertex
+		if provName == "vertex" {
+			opts = append(opts, gemini.WithBackend(gemini.BackendVertex))
+		} else if normalizedBackend != "" {
+			opts = append(opts, gemini.WithBackend(normalizedBackend))
+		}
+
+		if pc.Project != "" {
+			opts = append(opts, gemini.WithProject(pc.Project))
+		}
+		if pc.Location != "" {
+			opts = append(opts, gemini.WithLocation(pc.Location))
+		}
+		if !isVertex && apiKey != "" {
 			opts = append(opts, gemini.WithAPIKey(apiKey))
 		}
 		if pc.BaseURL != "" {
@@ -336,6 +359,9 @@ func resolveAPIKey(provName string, pc ProviderConfig) string {
 func detectDefaultProvider() string {
 	if os.Getenv(gemini.EnvAPIKey) != "" {
 		return "gemini"
+	}
+	if os.Getenv(gemini.EnvProject) != "" || os.Getenv(gemini.EnvUseVertexAI) != "" {
+		return "vertex"
 	}
 	if os.Getenv(openrouter.EnvAPIKey) != "" {
 		return "openrouter"

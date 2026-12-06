@@ -1,0 +1,1079 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textarea"
+	"github.com/charmbracelet/bubbles/viewport"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"github.com/Shonei/agents/pkg/approval"
+	"github.com/Shonei/agents/pkg/core"
+	"github.com/Shonei/agents/pkg/runtime"
+	"github.com/Shonei/agents/pkg/store"
+	"github.com/Shonei/agents/pkg/subagent"
+	"github.com/Shonei/agents/pkg/tool"
+)
+
+// AgentOption describes a configured agent available for live switching via /agent.
+type AgentOption struct {
+	Name        string
+	Provider    string
+	Model       string
+	Description string
+}
+
+// SwitchAgentFunc switches the active agent profile and returns the new session,
+// subagent manager, metadata, and resolved model name.
+type SwitchAgentFunc func(agentName string) (*runtime.Session, *subagent.Manager, store.SessionMeta, string, error)
+
+// SessionFactory creates or loads a runtime.Session for the TUI (used by /new and /sessions).
+type SessionFactory func(resumeID string) (*runtime.Session, *subagent.Manager, store.SessionMeta, error)
+
+// Options configures the Bubble Tea TUI.
+type Options struct {
+	AgentName    string
+	ModelName    string
+	WorkDir      string
+	Session      *runtime.Session
+	Meta         store.SessionMeta
+	Subagents    *subagent.Manager
+	Gate         *approval.Gate
+	Store        store.Store
+	Bridge       *Bridge
+	HideThinking bool
+	Agents       []AgentOption
+	SkillNames   []string
+	NewSession   SessionFactory
+	SwitchAgent  SwitchAgentFunc
+	InitialMsg   string
+}
+
+type transcriptKind int
+
+const (
+	itemRaw transcriptKind = iota
+	itemAssistantMarkdown
+)
+
+type transcriptItem struct {
+	kind     transcriptKind
+	text     string
+	cached   string
+	cachedAt int // width used for cached render
+}
+
+// Model is the Bubble Tea model driving the interactive v2 TUI.
+type Model struct {
+	opts Options
+
+	viewport viewport.Model
+	input    textarea.Model
+	spinner  spinner.Model
+
+	width  int
+	height int
+	ready  bool
+
+	mdRenderer     *markdownRenderer
+	transcript     []transcriptItem
+	streamText     strings.Builder
+	streamThinking strings.Builder
+	hideThinking   bool
+
+	pendingApproval *approvalPromptMsg
+
+	pickingSession bool
+	sessionList    []store.SessionMeta
+	pickerIdx      int
+
+	pickingAgent   bool
+	agentPickerIdx int
+}
+
+type slashCommand struct {
+	name string
+	desc string
+}
+
+var slashCommands = []slashCommand{
+	{name: "/agent", desc: "Switch agent profile (/agent [name])"},
+	{name: "/sessions", desc: "Browse & resume sessions for this directory"},
+	{name: "/new", desc: "Start a fresh session"},
+	{name: "/mode", desc: "Set approval mode (/mode ask|auto|allow-all)"},
+	{name: "/subagents", desc: "Show active subagents"},
+	{name: "/skills", desc: "List discovered skills"},
+	{name: "/clear", desc: "Clear transcript viewport"},
+	{name: "/help", desc: "Show shortcuts and commands"},
+	{name: "/quit", desc: "Exit the TUI"},
+}
+
+// New creates a new TUI Model.
+func New(opts Options) *Model {
+	ta := textarea.New()
+	ta.Placeholder = "Type a message... (Enter: send/steer | Ctrl+C: interrupt | Shift+Tab: mode | Ctrl+O: sessions)"
+	ta.Prompt = "❯ "
+	ta.CharLimit = 0
+	ta.SetHeight(3)
+	ta.ShowLineNumbers = false
+	ta.Focus()
+
+	sp := spinner.New()
+	sp.Spinner = spinner.Dot
+
+	m := &Model{
+		opts:         opts,
+		input:        ta,
+		spinner:      sp,
+		hideThinking: opts.HideThinking,
+	}
+
+	m.seedTranscriptFromHistory()
+
+	return m
+}
+
+// Run starts the Bubble Tea program and blocks until the user exits.
+func Run(opts Options) error {
+	model := New(opts)
+	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion())
+	if opts.Bridge != nil {
+		opts.Bridge.Attach(p)
+	}
+
+	_, err := p.Run()
+
+	return err
+}
+
+// Init initializes the spinner and optionally sends an initial prompt.
+func (m *Model) Init() tea.Cmd {
+	cmds := []tea.Cmd{textarea.Blink, m.spinner.Tick}
+	if strings.TrimSpace(m.opts.InitialMsg) != "" {
+		msg := strings.TrimSpace(m.opts.InitialMsg)
+		m.opts.InitialMsg = ""
+		cmds = append(cmds, m.startTurnCmd(msg))
+	}
+
+	return tea.Batch(cmds...)
+}
+
+// Update handles Bubble Tea messages (keys, window resize, SDK events, approvals).
+func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmds []tea.Cmd
+
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		m.resize()
+		m.refreshViewport()
+
+		return m, nil
+
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		m.spinner, cmd = m.spinner.Update(msg)
+
+		return m, cmd
+
+	case sdkEventMsg:
+		m.handleSDKEvent(msg.ev)
+		m.refreshViewport()
+
+		return m, nil
+
+	case approvalPromptMsg:
+		copyMsg := msg
+		m.pendingApproval = &copyMsg
+		m.resize()
+		m.refreshViewport()
+
+		return m, nil
+
+	case turnFinishedMsg:
+		m.flushStreams()
+		if msg.err != nil {
+			m.appendLine(toolErrStyle.Render("Error: " + msg.err.Error()))
+		}
+		m.persistSession()
+		m.refreshViewport()
+
+		return m, nil
+
+	case tea.KeyMsg:
+		return m.handleKey(msg)
+	}
+
+	var vpCmd tea.Cmd
+	m.viewport, vpCmd = m.viewport.Update(msg)
+	cmds = append(cmds, vpCmd)
+
+	var inCmd tea.Cmd
+	m.input, inCmd = m.input.Update(msg)
+	cmds = append(cmds, inCmd)
+
+	return m, tea.Batch(cmds...)
+}
+
+func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	// 1. Handle active approval prompt first.
+	if m.pendingApproval != nil {
+		switch strings.ToLower(msg.String()) {
+		case "y", "enter":
+			m.resolveApproval(tool.ApprovalAllow)
+
+			return m, nil
+		case "n":
+			m.resolveApproval(tool.ApprovalDeny)
+
+			return m, nil
+		case "a", "esc", "ctrl+c":
+			m.resolveApproval(tool.ApprovalAbort)
+
+			return m, nil
+		}
+
+		return m, nil
+	}
+
+	// 2. Handle session picker overlay.
+	if m.pickingSession {
+		switch msg.String() {
+		case "esc", "ctrl+o", "ctrl+c":
+			m.pickingSession = false
+			m.resize()
+
+			return m, nil
+		case "up", "k":
+			if m.pickerIdx > 0 {
+				m.pickerIdx--
+			}
+
+			return m, nil
+		case "down", "j":
+			if m.pickerIdx < len(m.sessionList)-1 {
+				m.pickerIdx++
+			}
+
+			return m, nil
+		case "enter":
+			if len(m.sessionList) > 0 && m.pickerIdx < len(m.sessionList) {
+				target := m.sessionList[m.pickerIdx]
+				m.pickingSession = false
+				m.switchSession(target.ID)
+				m.resize()
+				m.refreshViewport()
+			}
+
+			return m, nil
+		}
+
+		return m, nil
+	}
+
+	// 2b. Handle agent picker overlay.
+	if m.pickingAgent {
+		switch msg.String() {
+		case "esc", "ctrl+c":
+			m.pickingAgent = false
+			m.resize()
+
+			return m, nil
+		case "up", "k":
+			if m.agentPickerIdx > 0 {
+				m.agentPickerIdx--
+			}
+
+			return m, nil
+		case "down", "j":
+			if m.agentPickerIdx < len(m.opts.Agents)-1 {
+				m.agentPickerIdx++
+			}
+
+			return m, nil
+		case "enter":
+			if len(m.opts.Agents) > 0 && m.agentPickerIdx < len(m.opts.Agents) {
+				target := m.opts.Agents[m.agentPickerIdx]
+				m.pickingAgent = false
+				m.switchToAgent(target.Name)
+				m.resize()
+				m.refreshViewport()
+			}
+
+			return m, nil
+		}
+
+		return m, nil
+	}
+
+	// 3. Global shortcuts.
+	switch msg.String() {
+	case "ctrl+c":
+		if m.opts.Session != nil && m.opts.Session.State() == runtime.StateRunning {
+			m.opts.Session.Interrupt("interrupted by user (Ctrl+C)")
+			m.appendLine(systemNoteStyle.Render("⏸ Interrupt requested — pausing loop. Type new context and press Enter to resume."))
+			m.refreshViewport()
+
+			return m, nil
+		}
+		m.shutdown()
+
+		return m, tea.Quit
+
+	case "ctrl+q":
+		m.shutdown()
+
+		return m, tea.Quit
+
+	case "shift+tab":
+		if m.opts.Gate != nil {
+			next := m.opts.Gate.CycleMode()
+			m.appendLine(systemNoteStyle.Render(fmt.Sprintf("Approval mode switched to %s", strings.ToUpper(string(next)))))
+			m.refreshViewport()
+		}
+
+		return m, nil
+
+	case "ctrl+t":
+		m.hideThinking = !m.hideThinking
+		state := "shown"
+		if m.hideThinking {
+			state = "hidden"
+		}
+		m.appendLine(systemNoteStyle.Render("Thinking blocks " + state))
+		m.refreshViewport()
+
+		return m, nil
+
+	case "ctrl+o":
+		m.openSessionPicker()
+
+		return m, nil
+
+	case "pgup", "pgdown":
+		var vpCmd tea.Cmd
+		m.viewport, vpCmd = m.viewport.Update(msg)
+
+		return m, vpCmd
+
+	case "alt+enter":
+		text := strings.TrimSpace(m.input.Value())
+		if text == "" {
+			return m, nil
+		}
+		m.input.Reset()
+		if m.opts.Session != nil && m.opts.Session.State() == runtime.StateRunning {
+			m.appendLine(userLabelStyle.Render("You (interrupt & steer): ") + text)
+			m.opts.Session.InterruptAndSteer(core.NewTextMessage(core.RoleUser, text))
+			m.refreshViewport()
+
+			return m, nil
+		}
+
+		return m, m.submitText(text)
+
+	case "tab":
+		val := strings.TrimSpace(m.input.Value())
+		if strings.HasPrefix(val, "/") {
+			if completed := m.autocompleteSlash(val); completed != "" {
+				m.input.SetValue(completed)
+				m.input.CursorEnd()
+
+				return m, nil
+			}
+		}
+
+		return m, nil
+
+	case "enter":
+		text := strings.TrimSpace(m.input.Value())
+		if text == "" {
+			return m, nil
+		}
+		m.input.Reset()
+
+		return m, m.submitText(text)
+	}
+
+	var inCmd tea.Cmd
+	m.input, inCmd = m.input.Update(msg)
+
+	return m, inCmd
+}
+
+func (m *Model) submitText(text string) tea.Cmd {
+	if strings.HasPrefix(text, "/") {
+		return m.handleSlashCommand(text)
+	}
+
+	if m.opts.Session == nil {
+		return nil
+	}
+
+	// If the session is currently running, Steer without cancelling in-flight work.
+	if m.opts.Session.State() == runtime.StateRunning {
+		m.appendLine(userLabelStyle.Render("You (steer): ") + text)
+		m.opts.Session.Steer(core.NewTextMessage(core.RoleUser, text))
+		m.refreshViewport()
+
+		return nil
+	}
+
+	// If paused, resume with the user's extra context.
+	if m.opts.Session.State() == runtime.StatePaused {
+		m.appendLine(userLabelStyle.Render("You (resume): ") + text)
+		m.refreshViewport()
+
+		return m.resumeTurnCmd(text)
+	}
+
+	return m.startTurnCmd(text)
+}
+
+func (m *Model) startTurnCmd(text string) tea.Cmd {
+	m.appendLine(userLabelStyle.Render("You: ") + text)
+	if m.opts.Meta.Title == "" {
+		title := text
+		if len(title) > 60 {
+			title = title[:60] + "..."
+		}
+		m.opts.Meta.Title = title
+		if m.opts.Store != nil {
+			_ = m.opts.Store.SaveMeta(context.Background(), m.opts.Meta)
+		}
+	}
+	m.refreshViewport()
+
+	sess := m.opts.Session
+
+	return func() tea.Msg {
+		_, err := sess.RunTurn(context.Background(), core.NewTextMessage(core.RoleUser, text))
+
+		return turnFinishedMsg{err: err}
+	}
+}
+
+func (m *Model) resumeTurnCmd(text string) tea.Cmd {
+	sess := m.opts.Session
+
+	return func() tea.Msg {
+		extra := core.NewTextMessage(core.RoleUser, text)
+		_, err := sess.Resume(context.Background(), &extra)
+
+		return turnFinishedMsg{err: err}
+	}
+}
+
+func (m *Model) handleSlashCommand(cmdLine string) tea.Cmd {
+	parts := strings.Fields(cmdLine)
+	cmd := strings.ToLower(parts[0])
+
+	switch cmd {
+	case "/quit", "/exit":
+		m.shutdown()
+
+		return tea.Quit
+
+	case "/new":
+		m.switchSession("")
+		m.refreshViewport()
+
+	case "/agent", "/agents":
+		if len(parts) < 2 {
+			m.openAgentPicker()
+		} else {
+			m.switchToAgent(parts[1])
+			m.refreshViewport()
+		}
+
+	case "/skills":
+		if len(m.opts.SkillNames) == 0 {
+			m.appendLine(systemNoteStyle.Render("No skills discovered."))
+		} else {
+			m.appendLine(systemNoteStyle.Render("Discovered skills: " + strings.Join(m.opts.SkillNames, ", ")))
+		}
+		m.refreshViewport()
+
+	case "/sessions":
+		m.openSessionPicker()
+
+	case "/clear":
+		m.transcript = nil
+		m.refreshViewport()
+
+	case "/subagents":
+		if m.opts.Subagents == nil {
+			m.appendLine(systemNoteStyle.Render("Subagents are not enabled for this agent."))
+		} else {
+			list := m.opts.Subagents.List()
+			if len(list) == 0 {
+				m.appendLine(systemNoteStyle.Render("No subagents spawned in this session."))
+			} else {
+				var b strings.Builder
+				b.WriteString("Active subagents:\n")
+				for _, h := range list {
+					fmt.Fprintf(&b, "  - %s (%s): %s\n", h.ID, h.Role, h.Status)
+				}
+				m.appendLine(subagentStyle.Render(strings.TrimRight(b.String(), "\n")))
+			}
+		}
+		m.refreshViewport()
+
+	case "/mode":
+		if len(parts) < 2 {
+			if m.opts.Gate != nil {
+				m.appendLine(systemNoteStyle.Render("Current approval mode: " + string(m.opts.Gate.Mode())))
+			}
+		} else if m.opts.Gate != nil {
+			mode := approval.ParseMode(parts[1])
+			m.opts.Gate.SetMode(mode)
+			m.appendLine(systemNoteStyle.Render("Approval mode set to: " + string(mode)))
+		}
+		m.refreshViewport()
+
+	case "/help":
+		help := strings.Join([]string{
+			"Shortcuts:",
+			"  Enter        Send message / Steer running agent / Resume paused agent",
+			"  Alt+Enter    Interrupt running step & steer immediately",
+			"  Ctrl+C       Interrupt running loop (or quit when idle)",
+			"  Shift+Tab    Cycle approval mode (ASK -> AUTO -> ALLOW-ALL)",
+			"  Ctrl+O       Open session picker for current directory",
+			"  Ctrl+T       Toggle thinking blocks",
+			"Commands: /agent [name], /new, /sessions, /subagents, /skills, /mode <ask|auto|allow-all>, /clear, /quit",
+		}, "\n")
+		m.appendLine(systemNoteStyle.Render(help))
+		m.refreshViewport()
+
+	default:
+		m.appendLine(systemNoteStyle.Render("Unknown command: " + cmd + " (try /help)"))
+		m.refreshViewport()
+	}
+
+	return nil
+}
+
+func (m *Model) handleSDKEvent(ev core.Event) {
+	switch ev.Type {
+	case core.EventThinkingDelta:
+		m.streamThinking.WriteString(ev.Text)
+	case core.EventTextDelta:
+		m.streamText.WriteString(ev.Text)
+	case core.EventMessageCompleted:
+		m.flushStreams()
+		if ev.Usage != nil && (ev.Usage.InputTokens > 0 || ev.Usage.OutputTokens > 0) {
+			m.appendLine(systemNoteStyle.Render(
+				fmt.Sprintf("[tokens in=%d out=%d]", ev.Usage.InputTokens, ev.Usage.OutputTokens),
+			))
+		}
+	case core.EventToolCallStarted:
+		m.flushStreams()
+		m.appendLine(toolStyle.Render(fmt.Sprintf("⚙ %s %s", ev.ToolName, compactJSON(string(ev.ToolInput)))))
+	case core.EventToolApprovalRequested:
+		m.appendLine(systemNoteStyle.Render("✓ " + ev.Text))
+	case core.EventToolCallCompleted:
+		if ev.ToolResult != nil {
+			preview := truncate(strings.TrimSpace(ev.ToolResult.Content), 240)
+			if ev.ToolResult.IsError {
+				m.appendLine(toolErrStyle.Render(fmt.Sprintf("✗ %s: %s", ev.ToolName, preview)))
+			} else {
+				m.appendLine(systemNoteStyle.Render(fmt.Sprintf("↳ %s: %s", ev.ToolName, preview)))
+			}
+		}
+	case core.EventSteeringInjected:
+		m.appendLine(systemNoteStyle.Render("↪ Steering injected into loop"))
+	case core.EventTurnPaused:
+		m.flushStreams()
+		m.appendLine(warningTextStyle.Render("⏸ Session paused. Provide extra context and press Enter to resume."))
+	case core.EventSubagentSpawned:
+		m.appendLine(subagentStyle.Render(fmt.Sprintf("◈ Subagent spawned: %s (%s)", ev.SubagentID, ev.SubagentRole)))
+	case core.EventSubagentMessage:
+		m.appendLine(subagentStyle.Render(fmt.Sprintf("◈ [%s] %s", ev.SubagentRole, truncate(ev.Text, 200))))
+	case core.EventSubagentStopped:
+		m.appendLine(subagentStyle.Render(fmt.Sprintf("◈ Subagent stopped: %s", ev.SubagentID)))
+	case core.EventCompacted:
+		m.appendLine(systemNoteStyle.Render("⚡ Context compacted"))
+	case core.EventWarning:
+		m.appendLine(warningTextStyle.Render("⚠ " + ev.Text))
+	}
+}
+
+func (m *Model) flushStreams() {
+	if m.streamThinking.Len() > 0 {
+		if !m.hideThinking {
+			m.appendLine(thinkingStyle.Render("💭 " + strings.TrimSpace(m.streamThinking.String())))
+		}
+		m.streamThinking.Reset()
+	}
+	if m.streamText.Len() > 0 {
+		m.appendAssistantMarkdown(strings.TrimSpace(m.streamText.String()))
+		m.streamText.Reset()
+	}
+}
+
+func (m *Model) resolveApproval(dec tool.ApprovalDecision) {
+	if m.pendingApproval == nil {
+		return
+	}
+	req := m.pendingApproval.req
+	ch := m.pendingApproval.replyCh
+	m.pendingApproval = nil
+
+	label := "DENIED"
+	switch dec {
+	case tool.ApprovalAllow:
+		label = "ALLOWED"
+	case tool.ApprovalAbort:
+		label = "ABORTED"
+	}
+	m.appendLine(systemNoteStyle.Render(fmt.Sprintf("[%s] %s", label, req.Summary)))
+
+	select {
+	case ch <- dec:
+	default:
+	}
+
+	m.resize()
+	m.refreshViewport()
+}
+
+func (m *Model) openSessionPicker() {
+	if m.opts.Store == nil {
+		m.appendLine(systemNoteStyle.Render("No session store configured."))
+		m.refreshViewport()
+
+		return
+	}
+
+	sessions, err := m.opts.Store.ListSessions(context.Background())
+	if err != nil {
+		m.appendLine(toolErrStyle.Render("Failed to list sessions: " + err.Error()))
+		m.refreshViewport()
+
+		return
+	}
+
+	m.sessionList = sessions
+	m.pickerIdx = 0
+	m.pickingSession = true
+	m.resize()
+}
+
+func (m *Model) openAgentPicker() {
+	if len(m.opts.Agents) == 0 {
+		m.appendLine(systemNoteStyle.Render("No agents configured."))
+		m.refreshViewport()
+
+		return
+	}
+
+	m.agentPickerIdx = 0
+	for i, a := range m.opts.Agents {
+		if a.Name == m.opts.AgentName {
+			m.agentPickerIdx = i
+
+			break
+		}
+	}
+	m.pickingAgent = true
+	m.resize()
+}
+
+func (m *Model) switchToAgent(agentName string) {
+	if m.opts.SwitchAgent == nil {
+		m.appendLine(systemNoteStyle.Render("Agent switching is not configured."))
+
+		return
+	}
+
+	m.persistSession()
+	if m.opts.Subagents != nil {
+		m.opts.Subagents.StopAll()
+	}
+	if m.opts.Session != nil {
+		m.opts.Session.Stop()
+	}
+
+	sess, mgr, meta, modelName, err := m.opts.SwitchAgent(agentName)
+	if err != nil {
+		m.appendLine(toolErrStyle.Render("Failed to switch agent: " + err.Error()))
+
+		return
+	}
+
+	m.opts.AgentName = agentName
+	m.opts.ModelName = modelName
+	m.opts.Session = sess
+	m.opts.Subagents = mgr
+	m.opts.Meta = meta
+	m.transcript = nil
+	m.streamText.Reset()
+	m.streamThinking.Reset()
+	m.appendLine(systemNoteStyle.Render(fmt.Sprintf("Switched to agent %q (%s) — new session %s", agentName, modelName, meta.ID)))
+}
+
+func (m *Model) autocompleteSlash(val string) string {
+	// Support `/agent <prefix>` completion too.
+	if strings.HasPrefix(val, "/agent ") {
+		prefix := strings.TrimSpace(strings.TrimPrefix(val, "/agent "))
+		for _, a := range m.opts.Agents {
+			if strings.HasPrefix(strings.ToLower(a.Name), strings.ToLower(prefix)) {
+				return "/agent " + a.Name
+			}
+		}
+
+		return ""
+	}
+
+	lower := strings.ToLower(val)
+	for _, sc := range slashCommands {
+		if strings.HasPrefix(sc.name, lower) {
+			if sc.name == "/agent" || sc.name == "/mode" {
+				return sc.name + " "
+			}
+
+			return sc.name
+		}
+	}
+
+	return ""
+}
+
+func (m *Model) switchSession(resumeID string) {
+	if m.opts.NewSession == nil {
+		return
+	}
+
+	m.persistSession()
+	if m.opts.Subagents != nil {
+		m.opts.Subagents.StopAll()
+	}
+	if m.opts.Session != nil {
+		m.opts.Session.Stop()
+	}
+
+	sess, mgr, meta, err := m.opts.NewSession(resumeID)
+	if err != nil {
+		m.appendLine(toolErrStyle.Render("Failed to switch session: " + err.Error()))
+
+		return
+	}
+
+	m.opts.Session = sess
+	m.opts.Subagents = mgr
+	m.opts.Meta = meta
+	m.transcript = nil
+	m.streamText.Reset()
+	m.streamThinking.Reset()
+	m.seedTranscriptFromHistory()
+	if resumeID == "" {
+		m.appendLine(systemNoteStyle.Render("Started new session " + meta.ID))
+	} else {
+		m.appendLine(systemNoteStyle.Render("Resumed session " + meta.ID))
+	}
+}
+
+func (m *Model) seedTranscriptFromHistory() {
+	if m.opts.Session == nil {
+		return
+	}
+	for _, msg := range m.opts.Session.History() {
+		text := strings.TrimSpace(msg.Text())
+		if text == "" {
+			continue
+		}
+		if msg.Role == core.RoleUser {
+			m.appendLine(userLabelStyle.Render("You: ") + text)
+		} else {
+			m.appendAssistantMarkdown(text)
+		}
+	}
+}
+
+func (m *Model) persistSession() {
+	if m.opts.Store == nil || m.opts.Session == nil {
+		return
+	}
+	ctx := context.Background()
+	m.opts.Meta.State = m.opts.Session.State()
+	_ = m.opts.Store.SaveMeta(ctx, m.opts.Meta)
+	_ = m.opts.Store.SaveHistory(ctx, m.opts.Session.ID(), m.opts.Session.History())
+}
+
+func (m *Model) shutdown() {
+	m.persistSession()
+	if m.opts.Subagents != nil {
+		m.opts.Subagents.StopAll()
+	}
+	if m.opts.Session != nil {
+		m.opts.Session.Stop()
+	}
+}
+
+func (m *Model) appendLine(line string) {
+	m.transcript = append(m.transcript, transcriptItem{
+		kind: itemRaw,
+		text: line,
+	})
+}
+
+func (m *Model) appendAssistantMarkdown(md string) {
+	m.transcript = append(m.transcript, transcriptItem{
+		kind: itemAssistantMarkdown,
+		text: md,
+	})
+}
+
+func (m *Model) resize() {
+	if m.width <= 0 || m.height <= 0 {
+		return
+	}
+
+	overlayHeight := 0
+	if m.pendingApproval != nil {
+		overlayHeight = 6
+	} else if m.pickingSession || m.pickingAgent {
+		overlayHeight = 10
+	}
+
+	// Header (1) + Status (1) + Input (4) + Overlay
+	vpHeight := m.height - 6 - overlayHeight
+	if vpHeight < 4 {
+		vpHeight = 4
+	}
+
+	if !m.ready {
+		m.viewport = viewport.New(m.width, vpHeight)
+		m.ready = true
+	} else {
+		m.viewport.Width = m.width
+		m.viewport.Height = vpHeight
+	}
+
+	wrapWidth := max(20, m.width-4)
+	if m.mdRenderer == nil || m.mdRenderer.width != wrapWidth {
+		m.mdRenderer = newMarkdownRenderer(wrapWidth)
+	}
+
+	m.input.SetWidth(max(20, m.width-2))
+}
+
+func (m *Model) refreshViewport() {
+	if !m.ready {
+		return
+	}
+
+	wrapWidth := max(20, m.width-4)
+	lines := make([]string, 0, len(m.transcript)+2)
+
+	for i := range m.transcript {
+		it := &m.transcript[i]
+		if it.kind == itemAssistantMarkdown {
+			if it.cached == "" || it.cachedAt != wrapWidth {
+				rendered := it.text
+				if m.mdRenderer != nil {
+					rendered = m.mdRenderer.Render(it.text)
+				}
+				it.cached = assistantLabelStyle.Render("Assistant:") + "\n" + rendered
+				it.cachedAt = wrapWidth
+			}
+			lines = append(lines, it.cached)
+
+			continue
+		}
+
+		if m.width > 4 {
+			lines = append(lines, lipgloss.NewStyle().Width(m.width-2).Render(it.text))
+		} else {
+			lines = append(lines, it.text)
+		}
+	}
+
+	if !m.hideThinking && m.streamThinking.Len() > 0 {
+		thinking := thinkingStyle.Render("💭 " + m.streamThinking.String())
+		if m.width > 4 {
+			thinking = lipgloss.NewStyle().Width(m.width - 2).Render(thinking)
+		}
+		lines = append(lines, thinking)
+	}
+
+	if m.streamText.Len() > 0 {
+		rendered := m.streamText.String()
+		if m.mdRenderer != nil {
+			rendered = m.mdRenderer.Render(rendered)
+		}
+		lines = append(lines, assistantLabelStyle.Render("Assistant:")+"\n"+rendered)
+	}
+
+	m.viewport.SetContent(strings.Join(lines, "\n\n"))
+	m.viewport.GotoBottom()
+}
+
+// View renders the full TUI layout.
+func (m *Model) View() string {
+	if !m.ready {
+		return "Initializing TUI..."
+	}
+
+	// Top header
+	dirName := filepath.Base(m.opts.WorkDir)
+	subCount := 0
+	if m.opts.Subagents != nil {
+		subCount = len(m.opts.Subagents.List())
+	}
+	headerText := fmt.Sprintf(" agents v2  │  %s (%s)  │  dir: %s  │  session: %s  │  subagents: %d",
+		m.opts.AgentName, m.opts.ModelName, dirName, m.opts.Meta.ID, subCount)
+	header := headerStyle.Width(m.width).Render(headerText)
+
+	// Optional overlay
+	var overlay string
+	if m.pendingApproval != nil {
+		overlay = m.renderApprovalOverlay()
+	} else if m.pickingSession {
+		overlay = m.renderSessionPicker()
+	} else if m.pickingAgent {
+		overlay = m.renderAgentPicker()
+	} else if hint := m.renderSlashHint(); hint != "" {
+		overlay = hint
+	}
+
+	// Status bar
+	stateStr := "idle"
+	if m.opts.Session != nil {
+		stateStr = string(m.opts.Session.State())
+	}
+	if stateStr == string(runtime.StateRunning) {
+		stateStr = m.spinner.View() + " running"
+	}
+
+	mode := approval.ModeAsk
+	if m.opts.Gate != nil {
+		mode = m.opts.Gate.Mode()
+	}
+
+	status := statusBarStyle.Width(m.width).Render(
+		fmt.Sprintf("%s  │  %s  │  Ctrl+C: interrupt/quit  Shift+Tab: mode  Ctrl+O: sessions  /help",
+			modeBadge(mode), stateStr),
+	)
+
+	sections := []string{header, m.viewport.View()}
+	if overlay != "" {
+		sections = append(sections, overlay)
+	}
+	sections = append(sections, m.input.View(), status)
+
+	return lipgloss.JoinVertical(lipgloss.Left, sections...)
+}
+
+func (m *Model) renderApprovalOverlay() string {
+	req := m.pendingApproval.req
+	var b strings.Builder
+	fmt.Fprintf(&b, "Approval required: %s\n", req.Summary)
+	if reason, ok := req.Details["safety_reason"].(string); ok && reason != "" {
+		b.WriteString(warningTextStyle.Render("Safety classifier: "+reason) + "\n")
+	}
+	b.WriteString("[y] Allow   [n] Deny   [a] Abort")
+
+	return approvalBoxStyle.Width(max(20, m.width-2)).Render(b.String())
+}
+
+func (m *Model) renderSessionPicker() string {
+	var b strings.Builder
+	b.WriteString("Sessions for " + m.opts.WorkDir + " (↑/↓ select, Enter resume, Esc close):\n")
+	if len(m.sessionList) == 0 {
+		b.WriteString("  (no saved sessions in this directory)")
+	} else {
+		limit := min(len(m.sessionList), 7)
+		for i := 0; i < limit; i++ {
+			s := m.sessionList[i]
+			title := s.Title
+			if title == "" {
+				title = "(untitled)"
+			}
+			line := fmt.Sprintf("  %s  %s  [%s]", s.ID, truncate(title, 48), s.UpdatedAt.Local().Format("2006-01-02 15:04"))
+			if i == m.pickerIdx {
+				line = selectedItemStyle.Render(line)
+			}
+			b.WriteString(line + "\n")
+		}
+	}
+
+	return pickerBoxStyle.Width(max(20, m.width-2)).Render(strings.TrimRight(b.String(), "\n"))
+}
+
+func (m *Model) renderAgentPicker() string {
+	var b strings.Builder
+	b.WriteString("Switch agent (↑/↓ select, Enter switch, Esc close):\n")
+	limit := min(len(m.opts.Agents), 7)
+	for i := 0; i < limit; i++ {
+		a := m.opts.Agents[i]
+		active := "  "
+		if a.Name == m.opts.AgentName {
+			active = "* "
+		}
+		line := fmt.Sprintf("%s%-16s %-26s %s", active, a.Name, a.Model, truncate(a.Description, 40))
+		if i == m.agentPickerIdx {
+			line = selectedItemStyle.Render(line)
+		}
+		b.WriteString(line + "\n")
+	}
+
+	return pickerBoxStyle.Width(max(20, m.width-2)).Render(strings.TrimRight(b.String(), "\n"))
+}
+
+func (m *Model) renderSlashHint() string {
+	val := strings.TrimSpace(m.input.Value())
+	if !strings.HasPrefix(val, "/") {
+		return ""
+	}
+
+	var matches []string
+	if strings.HasPrefix(val, "/agent ") {
+		prefix := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(val, "/agent ")))
+		for _, a := range m.opts.Agents {
+			if prefix == "" || strings.HasPrefix(strings.ToLower(a.Name), prefix) {
+				matches = append(matches, fmt.Sprintf("/agent %s (%s)", a.Name, a.Model))
+			}
+		}
+	} else {
+		lower := strings.ToLower(val)
+		for _, sc := range slashCommands {
+			if strings.HasPrefix(sc.name, lower) {
+				matches = append(matches, fmt.Sprintf("%s — %s", sc.name, sc.desc))
+			}
+		}
+	}
+
+	if len(matches) == 0 {
+		return ""
+	}
+	if len(matches) > 5 {
+		matches = matches[:5]
+	}
+
+	return systemNoteStyle.Render("Tab to complete:\n  " + strings.Join(matches, "\n  "))
+}
+
+func compactJSON(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) > 120 {
+		return trimmed[:120] + "..."
+	}
+
+	return trimmed
+}
+
+func truncate(s string, maxLen int) string {
+	s = strings.ReplaceAll(s, "\n", " ")
+	if len(s) <= maxLen {
+		return s
+	}
+
+	return s[:maxLen] + "..."
+}

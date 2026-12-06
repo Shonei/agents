@@ -7,361 +7,349 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/spf13/pflag"
 	"gopkg.in/yaml.v3"
 
-	"github.com/Shonei/agents/pkg/sdk/audit"
-	"github.com/Shonei/agents/pkg/storage"
-	"github.com/Shonei/agents/pkg/utils"
+	"github.com/Shonei/agents/pkg/provider"
+	"github.com/Shonei/agents/pkg/provider/gemini"
+	"github.com/Shonei/agents/pkg/provider/openrouter"
+	"github.com/Shonei/agents/pkg/store"
 )
 
-var (
-	defaultConfigPath  = "~/agents/config.yaml"
-	configEnvOverwrite = "AGENTS_CONFIG"
-)
-
-func expandHomePath(path string) string {
-	if strings.HasPrefix(path, "~/") {
-		if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
-			return filepath.Join(homeDir, path[2:])
-		}
-	}
-
-	return path
-}
-
-func init() {
-	homeDir, _ := os.UserHomeDir()
-	if homeDir != "" {
-		defaultConfigPath = filepath.Join(homeDir, "agents", "config.yaml")
-	}
-
-	if envPath := os.Getenv(configEnvOverwrite); envPath != "" {
-		defaultConfigPath = expandHomePath(envPath)
-	}
-}
-
-type Agent struct {
-	Name          string `yaml:"name,omitempty"`
-	Description   string `yaml:"description,omitempty"`
-	SystemPrompts string `yaml:"system_prompt,omitempty"`
-	Model         string `yaml:"model,omitempty"`
-
-	// we will deal with this later
-	MaxTokens          *int       `yaml:"max_tokens,omitempty"`
-	MaxContextTokens   *int       `yaml:"max_context_tokens,omitempty"`
-	MaxContextTurns    *int       `yaml:"max_context_turns,omitempty"`
-	Temperature        *float64   `yaml:"temperature,omitempty"`
-	ResponseModalities []string   `yaml:"response_modalities,omitempty"`
-	ThinkingEnabled    bool       `yaml:"thinking_enabled,omitempty"`
-	ThinkingEffort     string     `yaml:"thinking_effort,omitempty"`
-	Tools              []ToolCall `yaml:"tools,omitempty"`
-
-	// Router-only fields. Populated when Kind == AgentKindRouter.
-	Kind         string        `yaml:"kind,omitempty"`
-	DefaultRoute string        `yaml:"default_route,omitempty"`
-	Routes       []RouteConfig `yaml:"routes,omitempty"`
-}
-
-// Agent kinds. An empty Kind is treated as AgentKindAgent for backward
-// compatibility with the original single-agent configs.
 const (
-	AgentKindAgent  = "agent"
-	AgentKindRouter = "router"
+	DefaultConfigFileName = "config.yaml"
+	LocalConfigFileName   = ".agents.yaml"
+
+	DefaultSafetyGeminiModel     = "gemini-2.5-flash-lite"
+	DefaultSafetyOpenRouterModel = "google/gemini-2.5-flash-lite"
 )
 
-// RouteConfig declares a single sub-agent route inside a router agent.
-// Agent is the name of another agent in the same config; When is a short
-// natural-language description shown to peer agents so they know when to
-// hand off to this route.
-type RouteConfig struct {
-	Agent string `yaml:"agent"`
-	When  string `yaml:"when"`
+// ProviderConfig holds credentials and endpoint overrides for an LLM provider.
+type ProviderConfig struct {
+	APIKey    string `yaml:"api_key,omitempty"`
+	APIKeyEnv string `yaml:"api_key_env,omitempty"`
+	BaseURL   string `yaml:"base_url,omitempty"`
 }
 
-type ToolCall struct {
-	Name   string            `yaml:"name"`
-	Config map[string]string `yaml:"config,omitempty"`
+// SafetyConfig configures the fast classifier model used by `auto` approval mode.
+type SafetyConfig struct {
+	Provider string `yaml:"provider,omitempty"`
+	Model    string `yaml:"model,omitempty"`
 }
 
-// IsRouter reports whether the agent is configured as a router rather
-// than a plain LLM-backed agent.
-func (a *Agent) IsRouter() bool {
-	return a.Kind == AgentKindRouter
+// AgentConfig defines a runnable agent or subagent profile.
+type AgentConfig struct {
+	Description      string   `yaml:"description,omitempty"`
+	Provider         string   `yaml:"provider,omitempty"`
+	Model            string   `yaml:"model,omitempty"`
+	Thinking         string   `yaml:"thinking,omitempty"`
+	Temperature      *float64 `yaml:"temperature,omitempty"`
+	MaxTokens        int      `yaml:"max_tokens,omitempty"`
+	MaxSteps         int      `yaml:"max_steps,omitempty"`
+	MaxContextTokens int      `yaml:"max_context_tokens,omitempty"`
+	SystemPrompt     string   `yaml:"system_prompt,omitempty"`
+	Tools            []string `yaml:"tools,omitempty"`
+	ServerTools      []string `yaml:"server_tools,omitempty"`
+	Skills           []string `yaml:"skills,omitempty"`
+	Subagents        []string `yaml:"subagents,omitempty"`
+	Shell            string   `yaml:"shell,omitempty"`
 }
 
+// Config is the root v2 YAML configuration.
 type Config struct {
-	GeminiAPIKey     string            `yaml:"gemini_api_key,omitempty"`
-	OpenRouterAPIKey string            `yaml:"openrouter_api_key,omitempty"`
-	FirecrawlAPIKey  string            `yaml:"firecrawl_api_key,omitempty"`
-	GitHubToken      string            `yaml:"github_token,omitempty"`
-	Agents           map[string]Agent  `yaml:"agents,omitempty"`
-	AuditConfig      audit.AuditConfig `yaml:"audit,omitempty"`
-	DBPath           string            `yaml:"db_path,omitempty"`
-	HideThinking     bool              `yaml:"hide_thinking,omitempty"`
-	HideGrounding    bool              `yaml:"hide_grounding,omitempty"`
+	DataDir          string                    `yaml:"data_dir,omitempty"`
+	DefaultAgent     string                    `yaml:"default_agent,omitempty"`
+	ApprovalMode     string                    `yaml:"approval_mode,omitempty"`
+	HideThinking     bool                      `yaml:"hide_thinking,omitempty"`
+	SkillsDir        string                    `yaml:"skills_dir,omitempty"`
+	Providers        map[string]ProviderConfig `yaml:"providers,omitempty"`
+	SafetyClassifier SafetyConfig              `yaml:"safety_classifier,omitempty"`
+	Agents           map[string]AgentConfig    `yaml:"agents,omitempty"`
 }
 
-func NewConfigFactory() *ConfigFactory {
-	return &ConfigFactory{}
-}
-
-type ConfigFactory struct {
-	configPath        string
-	outputFormat      string
-	hideThinking      bool
-	hideGrounding     bool
-	fileHideThinking  bool
-	fileHideGrounding bool
-	db                *storage.Storage
-	Config            *Config
-}
-
-func (c *ConfigFactory) AddFlags(flags *pflag.FlagSet) {
-	flags.StringVarP(&c.configPath, "config", "c", defaultConfigPath, "config file (default is "+defaultConfigPath+")")
-	flags.StringVarP(&c.outputFormat, "output", "o", "table", "output format (yaml, json, table)")
-	flags.BoolVar(&c.hideThinking, "hide-thinking", false, "hide thinking blocks from output")
-	flags.BoolVar(&c.hideGrounding, "hide-grounding", false, "hide grounding summary (server-side tool sources) from output")
-}
-
-func (c *ConfigFactory) LoadConfig() {
-	if c.configPath == "" {
-		fmt.Fprintln(os.Stderr, "config path is empty")
-		os.Exit(1)
+// DefaultConfigPath returns ~/agents/config.yaml.
+func DefaultConfigPath() string {
+	base := store.DefaultBaseDir()
+	if base == "" {
+		return DefaultConfigFileName
 	}
 
-	c.configPath = expandHomePath(c.configPath)
+	return filepath.Join(base, DefaultConfigFileName)
+}
 
-	var err error
-	c.Config, err = readOrCreateConfig(c.configPath)
+// Default returns a ready-to-use zero-config Config with sensible defaults.
+func Default() *Config {
+	defaultProv := detectDefaultProvider()
+	defaultModel := gemini.DefaultModel
+	safetyModel := DefaultSafetyGeminiModel
+	if defaultProv == "openrouter" {
+		defaultModel = openrouter.DefaultModel
+		safetyModel = DefaultSafetyOpenRouterModel
+	}
+
+	baseDir := store.DefaultBaseDir()
+	skillsDir := ""
+	if baseDir != "" {
+		skillsDir = filepath.Join(baseDir, "skills")
+	}
+
+	return &Config{
+		DataDir:      baseDir,
+		DefaultAgent: "default",
+		ApprovalMode: "auto",
+		SkillsDir:    skillsDir,
+		Providers: map[string]ProviderConfig{
+			"gemini":     {APIKeyEnv: gemini.EnvAPIKey},
+			"openrouter": {APIKeyEnv: openrouter.EnvAPIKey},
+		},
+		SafetyClassifier: SafetyConfig{
+			Provider: defaultProv,
+			Model:    safetyModel,
+		},
+		Agents: map[string]AgentConfig{
+			"default": {
+				Description:      "General-purpose software engineering agent",
+				Provider:         defaultProv,
+				Model:            defaultModel,
+				Thinking:         "medium",
+				MaxSteps:         100,
+				MaxContextTokens: 120000,
+				SystemPrompt:     "You are a concise, capable software engineering assistant. Use tools to inspect files before editing, verify changes with tests, and delegate parallel subtasks to subagents when helpful.",
+				Tools:            []string{"core", "subagents"},
+			},
+		},
+	}
+}
+
+// Load reads global config (default ~/agents/config.yaml) and merges an optional
+// project-local `.agents.yaml` in workDir. Missing config files are not errors.
+func Load(configPath, workDir string) (*Config, error) {
+	cfg := Default()
+
+	globalPath := configPath
+	if strings.TrimSpace(globalPath) == "" {
+		globalPath = DefaultConfigPath()
+	}
+	globalPath = expandHome(globalPath)
+
+	if err := mergeFile(cfg, globalPath, configPath != ""); err != nil {
+		return nil, err
+	}
+
+	if strings.TrimSpace(workDir) != "" {
+		localPath := filepath.Join(workDir, LocalConfigFileName)
+		if err := mergeFile(cfg, localPath, false); err != nil {
+			return nil, err
+		}
+	}
+
+	if cfg.DataDir == "" {
+		cfg.DataDir = store.DefaultBaseDir()
+	}
+	cfg.DataDir = expandHome(cfg.DataDir)
+	if cfg.SkillsDir == "" && cfg.DataDir != "" {
+		cfg.SkillsDir = filepath.Join(cfg.DataDir, "skills")
+	}
+	cfg.SkillsDir = expandHome(cfg.SkillsDir)
+
+	return cfg, nil
+}
+
+func mergeFile(dst *Config, path string, required bool) error {
+	data, err := os.ReadFile(path) // #nosec G304 - caller/config-specified path
 	if err != nil {
-		fmt.Fprintln(os.Stderr, fmt.Errorf("failed to load config: %v", err))
-		os.Exit(1)
+		if errors.Is(err, os.ErrNotExist) && !required {
+			return nil
+		}
+
+		return fmt.Errorf("read config %s: %w", path, err)
 	}
 
-	c.fileHideThinking = c.Config.HideThinking
-	c.fileHideGrounding = c.Config.HideGrounding
-
-	if c.hideThinking {
-		c.Config.HideThinking = true
+	var overlay Config
+	if err := yaml.Unmarshal(data, &overlay); err != nil {
+		return fmt.Errorf("parse config %s: %w", path, err)
 	}
 
-	if c.hideGrounding {
-		c.Config.HideGrounding = true
+	if overlay.DataDir != "" {
+		dst.DataDir = overlay.DataDir
 	}
-}
+	if overlay.DefaultAgent != "" {
+		dst.DefaultAgent = overlay.DefaultAgent
+	}
+	if overlay.ApprovalMode != "" {
+		dst.ApprovalMode = overlay.ApprovalMode
+	}
+	if overlay.HideThinking {
+		dst.HideThinking = true
+	}
+	if overlay.SkillsDir != "" {
+		dst.SkillsDir = overlay.SkillsDir
+	}
+	if overlay.SafetyClassifier.Provider != "" {
+		dst.SafetyClassifier.Provider = overlay.SafetyClassifier.Provider
+	}
+	if overlay.SafetyClassifier.Model != "" {
+		dst.SafetyClassifier.Model = overlay.SafetyClassifier.Model
+	}
 
-func (c *ConfigFactory) Close() error {
-	if c.db != nil {
-		err := c.db.Close()
-		c.db = nil
+	if dst.Providers == nil {
+		dst.Providers = make(map[string]ProviderConfig)
+	}
+	for name, pc := range overlay.Providers {
+		dst.Providers[name] = pc
+	}
 
-		return err
+	if dst.Agents == nil {
+		dst.Agents = make(map[string]AgentConfig)
+	}
+	for name, ac := range overlay.Agents {
+		dst.Agents[name] = ac
 	}
 
 	return nil
 }
 
-func (c *ConfigFactory) AddAgent(agent Agent) {
-	if c.Config.Agents == nil {
-		c.Config.Agents = make(map[string]Agent)
+// Agent looks up a named agent (or DefaultAgent if name is empty).
+func (c *Config) Agent(name string) (string, AgentConfig, error) {
+	if strings.TrimSpace(name) == "" {
+		name = c.DefaultAgent
+	}
+	if name == "" {
+		name = "default"
 	}
 
-	c.Config.Agents[agent.Name] = agent
-
-	c.SaveConfig()
-}
-
-func (c *ConfigFactory) GetAgent(name string) Agent {
-	agent, ok := c.Config.Agents[name]
+	ac, ok := c.Agents[name]
 	if !ok {
-		utils.NewExitError().WithMessage(fmt.Sprintf("agent '%s' not found in config", name)).Done()
+		return "", AgentConfig{}, fmt.Errorf("agent %q not found in config", name)
 	}
 
-	return agent
+	return name, ac, nil
 }
 
-func (c *ConfigFactory) GetGeminiAPIKey() string {
-	if key := os.Getenv("GEMINI_API_KEY"); key != "" {
-		return key
+// BuildProvider constructs a v2 provider.Provider for the given AgentConfig.
+func (c *Config) BuildProvider(ac AgentConfig) (provider.Provider, error) {
+	provName := strings.ToLower(strings.TrimSpace(ac.Provider))
+	if provName == "" {
+		provName = detectDefaultProvider()
 	}
 
-	return c.Config.GeminiAPIKey
-}
+	pc := c.Providers[provName]
+	apiKey := resolveAPIKey(provName, pc)
 
-func (c *ConfigFactory) GetOpenRouterAPIKey() string {
-	if key := os.Getenv("OPENROUTER_API_KEY"); key != "" {
-		return key
-	}
-
-	return c.Config.OpenRouterAPIKey
-}
-
-func (c *ConfigFactory) GetFirecrawlAPIKey() string {
-	if key := os.Getenv("FIRECRAWL_API_KEY"); key != "" {
-		return key
-	}
-
-	return c.Config.FirecrawlAPIKey
-}
-
-func (c *ConfigFactory) GetGitHubToken() string {
-	if token := os.Getenv("GITHUB_TOKEN"); token != "" {
-		return token
-	}
-
-	return c.Config.GitHubToken
-}
-
-func (c *ConfigFactory) SaveConfig() {
-	cfgToSave := *c.Config
-	cfgToSave.HideThinking = c.fileHideThinking
-	cfgToSave.HideGrounding = c.fileHideGrounding
-
-	b, err := yaml.Marshal(&cfgToSave)
-	if err != nil {
-		utils.NewExitError().WithMessage("failed to marshal CLI config").WithReason(err).Done()
-	}
-
-	err = os.WriteFile(c.configPath, b, 0o600)
-	if err != nil {
-		utils.NewExitError().WithMessage("unable to persist CLI config").WithReason(err).Done()
-	}
-}
-
-func (c *ConfigFactory) GetDB() *storage.Storage {
-	if c.db != nil {
-		return c.db
-	}
-
-	if c.Config == nil || c.Config.DBPath == "" {
-		utils.NewExitError().WithMessage("DB not initialized, Did you remember to set 'db_path' in your config?").Done()
-	}
-
-	db, err := storage.NewStorage(expandHomePath(c.Config.DBPath))
-	if err != nil {
-		utils.NewExitError().WithMessage("failed to open DB").WithReason(err).Done()
-	}
-
-	c.db = db
-
-	return c.db
-}
-
-func (c *ConfigFactory) Print(resource any) {
-	utils.Print(resource, c.outputFormat)
-}
-
-func readOrCreateConfig(configPath string) (*Config, error) {
-	config := Config{}
-
-	b, err := os.ReadFile(configPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			// 0o700, not 0o600: a directory needs the execute bit to be
-			// traversable, otherwise the WriteFile below cannot open a path
-			// inside it. Kept owner-only because the config holds API keys.
-			createErr := os.MkdirAll(filepath.Dir(configPath), 0o700)
-			if createErr != nil {
-				return nil, fmt.Errorf("failed to create config directory: %v", createErr)
-			}
-
-			createErr = os.WriteFile(configPath, []byte{}, 0o600)
-			if createErr != nil {
-				return nil, fmt.Errorf("failed to create config file: %v", createErr)
-			}
-
-			return &config, nil
+	switch provName {
+	case "gemini":
+		var opts []gemini.Option
+		if apiKey != "" {
+			opts = append(opts, gemini.WithAPIKey(apiKey))
+		}
+		if pc.BaseURL != "" {
+			opts = append(opts, gemini.WithBaseURL(pc.BaseURL))
+		}
+		if ac.Model != "" {
+			opts = append(opts, gemini.WithModel(ac.Model))
+		}
+		if ac.MaxTokens > 0 {
+			opts = append(opts, gemini.WithMaxTokens(ac.MaxTokens))
+		}
+		if ac.Temperature != nil {
+			opts = append(opts, gemini.WithTemperature(*ac.Temperature))
+		}
+		if ac.Thinking != "" && strings.ToLower(ac.Thinking) != "off" && strings.ToLower(ac.Thinking) != "none" {
+			opts = append(opts, gemini.WithThinking(ac.Thinking))
 		}
 
-		return nil, err
-	}
+		return gemini.New(opts...), nil
 
-	err = yaml.Unmarshal(b, &config)
-	if err != nil {
-		return nil, fmt.Errorf("failed to unmarshal config: %v", err)
-	}
+	case "openrouter":
+		var opts []openrouter.Option
+		if apiKey != "" {
+			opts = append(opts, openrouter.WithAPIKey(apiKey))
+		}
+		if pc.BaseURL != "" {
+			opts = append(opts, openrouter.WithBaseURL(pc.BaseURL))
+		}
+		if ac.Model != "" {
+			opts = append(opts, openrouter.WithModel(ac.Model))
+		}
+		if ac.MaxTokens > 0 {
+			opts = append(opts, openrouter.WithMaxTokens(ac.MaxTokens))
+		}
+		if ac.Temperature != nil {
+			opts = append(opts, openrouter.WithTemperature(*ac.Temperature))
+		}
+		if ac.Thinking != "" && strings.ToLower(ac.Thinking) != "off" && strings.ToLower(ac.Thinking) != "none" {
+			opts = append(opts, openrouter.WithThinking(ac.Thinking))
+		}
 
-	if err := normalizeAndValidateAgents(&config); err != nil {
-		return nil, err
-	}
+		return openrouter.New(opts...), nil
 
-	return &config, nil
+	default:
+		return nil, fmt.Errorf("unsupported provider %q", provName)
+	}
 }
 
-// normalizeAndValidateAgents fills in defaults on router agents and
-// rejects configurations that would blow up later at runtime (unknown
-// routes, missing classifier block, nested routers, etc.). Single-agent
-// configs are left untouched.
-func normalizeAndValidateAgents(c *Config) error {
-	for name, agent := range c.Agents {
-		if agent.Name == "" {
-			agent.Name = name
-		}
-
-		if agent.Kind == "" {
-			agent.Kind = AgentKindAgent
-		}
-
-		switch agent.Kind {
-		case AgentKindAgent:
-			// nothing to validate for plain agents beyond what the SDK
-			// already enforces when it tries to build them.
-		case AgentKindRouter:
-			if err := validateRouterAgent(name, &agent, c.Agents); err != nil {
-				return err
-			}
-		default:
-			return fmt.Errorf("agent %q: unknown kind %q (expected %q or %q)",
-				name, agent.Kind, AgentKindAgent, AgentKindRouter)
-		}
-
-		c.Agents[name] = agent
+// BuildSafetyProvider constructs the fast classifier provider used in `auto` mode.
+func (c *Config) BuildSafetyProvider() (provider.Provider, error) {
+	provName := c.SafetyClassifier.Provider
+	if provName == "" {
+		provName = detectDefaultProvider()
 	}
 
-	return nil
+	model := c.SafetyClassifier.Model
+	if model == "" {
+		if provName == "openrouter" {
+			model = DefaultSafetyOpenRouterModel
+		} else {
+			model = DefaultSafetyGeminiModel
+		}
+	}
+
+	zero := 0.0
+
+	return c.BuildProvider(AgentConfig{
+		Provider:    provName,
+		Model:       model,
+		MaxTokens:   256,
+		Temperature: &zero,
+		Thinking:    "off",
+	})
 }
 
-func validateRouterAgent(name string, agent *Agent, all map[string]Agent) error {
-	if agent.DefaultRoute == "" {
-		return fmt.Errorf("router %q: default_route is required", name)
+func resolveAPIKey(provName string, pc ProviderConfig) string {
+	if pc.APIKey != "" {
+		return pc.APIKey
+	}
+	if pc.APIKeyEnv != "" {
+		if v := os.Getenv(pc.APIKeyEnv); v != "" {
+			return v
+		}
+	}
+	switch provName {
+	case "gemini":
+		return os.Getenv(gemini.EnvAPIKey)
+	case "openrouter":
+		return os.Getenv(openrouter.EnvAPIKey)
+	default:
+		return ""
+	}
+}
+
+func detectDefaultProvider() string {
+	if os.Getenv(gemini.EnvAPIKey) != "" {
+		return "gemini"
+	}
+	if os.Getenv(openrouter.EnvAPIKey) != "" {
+		return "openrouter"
 	}
 
-	if len(agent.Routes) < 2 {
-		return fmt.Errorf("router %q: at least 2 routes are required, got %d", name, len(agent.Routes))
+	return "gemini"
+}
+
+func expandHome(p string) string {
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, p[2:])
+		}
 	}
 
-	seen := make(map[string]struct{}, len(agent.Routes))
-	for i, route := range agent.Routes {
-		if route.Agent == "" {
-			return fmt.Errorf("router %q: routes[%d].agent is required", name, i)
-		}
-
-		if route.Agent == name {
-			return fmt.Errorf("router %q: route refers back to itself", name)
-		}
-
-		target, ok := all[route.Agent]
-		if !ok {
-			return fmt.Errorf("router %q: routes[%d] points to unknown agent %q", name, i, route.Agent)
-		}
-
-		if target.Kind == AgentKindRouter {
-			return fmt.Errorf("router %q: routes[%d] points to another router %q (nested routers are not supported)",
-				name, i, route.Agent)
-		}
-
-		if _, dup := seen[route.Agent]; dup {
-			return fmt.Errorf("router %q: route %q is declared more than once", name, route.Agent)
-		}
-
-		seen[route.Agent] = struct{}{}
-	}
-
-	if _, ok := seen[agent.DefaultRoute]; !ok {
-		return fmt.Errorf("router %q: default_route %q is not one of the configured routes",
-			name, agent.DefaultRoute)
-	}
-
-	return nil
+	return p
 }

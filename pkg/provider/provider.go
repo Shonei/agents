@@ -1,92 +1,114 @@
-// Package provider maps an agent's configured model string onto a concrete
-// provider-backed sdk.Agent. It exists so that every entry point (engage,
-// context previews, future commands) resolves models the same way instead of
-// each re-implementing the dispatch.
 package provider
 
 import (
-	"fmt"
-	"strings"
+	"context"
+	"errors"
 
-	"github.com/Shonei/agents/pkg/config"
-	"github.com/Shonei/agents/pkg/sdk"
-	"github.com/Shonei/agents/pkg/sdk/gemini"
-	"github.com/Shonei/agents/pkg/sdk/openrouter"
+	"github.com/Shonei/agents/pkg/core"
 )
 
-// New constructs the right provider-backed sdk.Agent for the given agent
-// config based on its model string. OpenRouter model IDs are namespaced as
-// "<provider>/<model>" (and so contain a slash); native Gemini IDs contain
-// "gemini". Anything else is unsupported.
-func New(c *config.ConfigFactory, agent config.Agent) (sdk.Agent, error) {
-	switch {
-	case strings.Contains(agent.Model, "/"):
-		return newOpenRouter(c, agent), nil
-	case strings.Contains(strings.ToLower(agent.Model), "gemini"):
-		return newGemini(c, agent), nil
-	default:
-		return nil, fmt.Errorf("unsupported model: %s", agent.Model)
+// Provider is the minimal, context-aware interface implemented by every LLM backend.
+type Provider interface {
+	// Name returns the provider identifier (e.g. "gemini", "openrouter").
+	Name() string
+
+	// Model returns the default model configured for this provider instance.
+	Model() string
+
+	// Generate executes a single non-streaming completion request.
+	Generate(ctx context.Context, req core.ModelRequest) (*core.ModelResponse, error)
+
+	// Stream executes a streaming completion request. The returned channel emits
+	// zero or more TextDelta / ThinkingDelta events followed by either a
+	// StreamEventComplete (carrying the full aggregated ModelResponse) or a
+	// StreamEventError, and is then closed.
+	Stream(ctx context.Context, req core.ModelRequest) (<-chan core.StreamEvent, error)
+}
+
+// StreamFromGenerate adapts a synchronous Generate call into a Stream channel.
+func StreamFromGenerate(
+	ctx context.Context,
+	fn func(context.Context) (*core.ModelResponse, error),
+) <-chan core.StreamEvent {
+	ch := make(chan core.StreamEvent, 4)
+
+	go func() {
+		defer close(ch)
+
+		resp, err := fn(ctx)
+		if err != nil {
+			sendStreamEvent(ctx, ch, core.StreamEvent{Type: core.StreamEventError, Err: err})
+
+			return
+		}
+
+		if thinking := resp.Message.Thinking(); thinking != "" {
+			sendStreamEvent(ctx, ch, core.StreamEvent{
+				Type:  core.StreamEventThinkingDelta,
+				Delta: thinking,
+			})
+		}
+
+		if text := resp.Message.Text(); text != "" {
+			sendStreamEvent(ctx, ch, core.StreamEvent{
+				Type:  core.StreamEventTextDelta,
+				Delta: text,
+			})
+		}
+
+		sendStreamEvent(ctx, ch, core.StreamEvent{
+			Type:     core.StreamEventComplete,
+			Response: resp,
+		})
+	}()
+
+	return ch
+}
+
+// CollectStream consumes a StreamEvent channel, optionally forwarding deltas to
+// onEvent, and returns the final ModelResponse or error.
+func CollectStream(
+	ctx context.Context,
+	ch <-chan core.StreamEvent,
+	onEvent func(core.StreamEvent),
+) (*core.ModelResponse, error) {
+	var final *core.ModelResponse
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case ev, ok := <-ch:
+			if !ok {
+				if final == nil {
+					return nil, errors.New("provider stream closed without a complete response")
+				}
+
+				return final, nil
+			}
+
+			if ev.Type == core.StreamEventError {
+				if ev.Err != nil {
+					return nil, ev.Err
+				}
+
+				return nil, errors.New("provider stream emitted error event")
+			}
+
+			if onEvent != nil {
+				onEvent(ev)
+			}
+
+			if ev.Type == core.StreamEventComplete && ev.Response != nil {
+				final = ev.Response
+			}
+		}
 	}
 }
 
-func newGemini(c *config.ConfigFactory, agent config.Agent) sdk.Agent {
-	opts := []gemini.AgentOption{
-		gemini.WithAPIKey(c.GetGeminiAPIKey()),
-		gemini.WithModel(agent.Model),
+func sendStreamEvent(ctx context.Context, ch chan<- core.StreamEvent, ev core.StreamEvent) {
+	select {
+	case ch <- ev:
+	case <-ctx.Done():
 	}
-
-	if agent.ThinkingEnabled || agent.ThinkingEffort != "" {
-		opts = append(opts, gemini.WithThinkingEffort(agent.ThinkingEffort))
-	}
-
-	if agent.MaxTokens != nil {
-		opts = append(opts, gemini.WithMaxTokens(*agent.MaxTokens))
-	}
-
-	if agent.MaxContextTokens != nil {
-		opts = append(opts, gemini.WithMaxContextTokens(*agent.MaxContextTokens))
-	}
-
-	if agent.MaxContextTurns != nil {
-		opts = append(opts, gemini.WithMaxContextTurns(*agent.MaxContextTurns))
-	}
-
-	if agent.Temperature != nil {
-		opts = append(opts, gemini.WithTemperature(*agent.Temperature))
-	}
-
-	if agent.ResponseModalities != nil {
-		opts = append(opts, gemini.WithResponseModalities(agent.ResponseModalities))
-	}
-
-	return gemini.NewAgent(opts...)
-}
-
-func newOpenRouter(c *config.ConfigFactory, agent config.Agent) sdk.Agent {
-	opts := []openrouter.AgentOption{
-		openrouter.WithAPIKey(c.GetOpenRouterAPIKey()),
-		openrouter.WithModel(agent.Model),
-	}
-
-	if agent.ThinkingEnabled || agent.ThinkingEffort != "" {
-		opts = append(opts, openrouter.WithThinkingEffort(agent.ThinkingEffort))
-	}
-
-	if agent.MaxTokens != nil {
-		opts = append(opts, openrouter.WithMaxTokens(*agent.MaxTokens))
-	}
-
-	if agent.MaxContextTokens != nil {
-		opts = append(opts, openrouter.WithMaxContextTokens(*agent.MaxContextTokens))
-	}
-
-	if agent.MaxContextTurns != nil {
-		opts = append(opts, openrouter.WithMaxContextTurns(*agent.MaxContextTurns))
-	}
-
-	if agent.Temperature != nil {
-		opts = append(opts, openrouter.WithTemperature(*agent.Temperature))
-	}
-
-	return openrouter.NewAgent(opts...)
 }

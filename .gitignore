@@ -1,4 +1,5 @@
 temp/
+bin/
 dp.yaml
 agents
 .idea/

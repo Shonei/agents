@@ -1,0 +1,47 @@
+# Agents v2 example configuration (~/.agents/config.yaml or ~/agents/config.yaml)
+default_agent: default
+approval_mode: auto # ask | auto | allow-all
+hide_thinking: false
+skills_dir: ~/agents/skills
+
+providers:
+  gemini:
+    api_key_env: GEMINI_API_KEY
+  openrouter:
+    api_key_env: OPENROUTER_API_KEY
+
+# Fast/cheap classifier model used by `auto` mode to judge bash commands.
+safety_classifier:
+  provider: gemini
+  model: gemini-2.5-flash-lite
+
+agents:
+  default:
+    description: General-purpose coding & orchestration agent
+    provider: gemini
+    model: gemini-3.1-pro-preview
+    thinking: medium
+    max_steps: 100
+    max_context_tokens: 120000
+    tools: [core, subagents]
+    server_tools: [google_search, url_context]
+    subagents: [researcher]
+    system_prompt: |
+      You are a concise, capable software engineering assistant.
+      Use tools to inspect files before editing and verify changes with tests.
+
+  researcher:
+    description: Fast read-only codebase researcher
+    provider: gemini
+    model: gemini-2.5-flash
+    tools: [view_file, list_dir]
+    system_prompt: |
+      You are a read-only codebase researcher. Inspect files and report concise findings.
+
+  pr-reviewer:
+    description: GitHub Pull Request reviewer
+    provider: gemini
+    model: gemini-3.1-pro-preview
+    tools: [core, github]
+    system_prompt: |
+      You are a thorough Senior Software Engineer reviewing pull requests via github_pr_review.

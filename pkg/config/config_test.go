@@ -5,242 +5,46 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestGetGeminiAPIKey(t *testing.T) {
-	c := NewConfigFactory()
-	c.Config = &Config{
-		GeminiAPIKey: "global-gemini-key",
-	}
+func TestLoadWithLocalOverlay(t *testing.T) {
+	tmp := t.TempDir()
+	globalPath := filepath.Join(tmp, "config.yaml")
+	workDir := filepath.Join(tmp, "repo")
+	require.NoError(t, os.MkdirAll(workDir, 0o750))
 
-	tests := []struct {
-		name     string
-		envVars  map[string]string
-		expected string
-	}{
-		{
-			name: "Env var set",
-			envVars: map[string]string{
-				"GEMINI_API_KEY": "env-gemini-key",
-			},
-			expected: "env-gemini-key",
-		},
-		{
-			name:     "Global config fallback",
-			expected: "global-gemini-key",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			for k, v := range tt.envVars {
-				os.Setenv(k, v)
-				defer os.Unsetenv(k)
-			}
-
-			apiKey := c.GetGeminiAPIKey()
-			assert.Equal(t, tt.expected, apiKey)
-		})
-	}
-}
-
-func TestNormalizeAndValidateAgents(t *testing.T) {
-	planner := Agent{Name: "planner", Model: "gemini-3.1-pro-preview"}
-	builder := Agent{Name: "builder", Model: "gemini-3.1-pro-preview"}
-
-	validRouter := func() Agent {
-		return Agent{
-			Name:         "dev",
-			Kind:         AgentKindRouter,
-			DefaultRoute: "planner",
-			Routes: []RouteConfig{
-				{Agent: "planner", When: "exploring"},
-				{Agent: "builder", When: "implementing"},
-			},
-		}
-	}
-
-	tests := []struct {
-		name       string
-		agents     map[string]Agent
-		wantErrSub string
-		check      func(t *testing.T, c *Config)
-	}{
-		{
-			name: "valid router normalizes agents",
-			agents: map[string]Agent{
-				"planner": planner,
-				"builder": builder,
-				"dev":     validRouter(),
-			},
-			check: func(t *testing.T, c *Config) {
-				router := c.Agents["dev"]
-				assert.Equal(t, AgentKindRouter, router.Kind)
-				assert.Equal(t, "planner", router.DefaultRoute)
-
-				plain := c.Agents["planner"]
-				assert.Equal(t, AgentKindAgent, plain.Kind, "missing kind should normalize to %q", AgentKindAgent)
-			},
-		},
-		{
-			name: "unknown kind fails",
-			agents: map[string]Agent{
-				"weird": {Name: "weird", Kind: "supervisor"},
-			},
-			wantErrSub: "unknown kind",
-		},
-		{
-			name: "router without default_route fails",
-			agents: map[string]Agent{
-				"planner": planner,
-				"builder": builder,
-				"dev": {
-					Name:   "dev",
-					Kind:   AgentKindRouter,
-					Routes: []RouteConfig{{Agent: "planner"}, {Agent: "builder"}},
-				},
-			},
-			wantErrSub: "default_route is required",
-		},
-		{
-			name: "router default_route not in routes fails",
-			agents: map[string]Agent{
-				"planner": planner,
-				"builder": builder,
-				"dev": func() Agent {
-					r := validRouter()
-					r.DefaultRoute = "missing"
-
-					return r
-				}(),
-			},
-			wantErrSub: "default_route",
-		},
-		{
-			name: "router pointing to unknown agent fails",
-			agents: map[string]Agent{
-				"planner": planner,
-				"dev": func() Agent {
-					r := validRouter()
-					r.Routes = []RouteConfig{
-						{Agent: "planner"},
-						{Agent: "ghost"},
-					}
-
-					return r
-				}(),
-			},
-			wantErrSub: "unknown agent",
-		},
-		{
-			name: "nested router fails",
-			agents: map[string]Agent{
-				"planner": planner,
-				"builder": builder,
-				"inner":   validRouter(),
-				"dev": {
-					Name:         "dev",
-					Kind:         AgentKindRouter,
-					DefaultRoute: "planner",
-					Routes: []RouteConfig{
-						{Agent: "planner"},
-						{Agent: "inner"},
-					},
-				},
-			},
-			wantErrSub: "nested routers",
-		},
-		{
-			name: "router with single route fails",
-			agents: map[string]Agent{
-				"planner": planner,
-				"dev": {
-					Name:         "dev",
-					Kind:         AgentKindRouter,
-					DefaultRoute: "planner",
-					Routes:       []RouteConfig{{Agent: "planner"}},
-				},
-			},
-			wantErrSub: "at least 2 routes",
-		},
-		{
-			name: "router with duplicate route fails",
-			agents: map[string]Agent{
-				"planner": planner,
-				"dev": {
-					Name:         "dev",
-					Kind:         AgentKindRouter,
-					DefaultRoute: "planner",
-					Routes: []RouteConfig{
-						{Agent: "planner"},
-						{Agent: "planner"},
-					},
-				},
-			},
-			wantErrSub: "declared more than once",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := &Config{Agents: tt.agents}
-			err := normalizeAndValidateAgents(cfg)
-
-			if tt.wantErrSub != "" {
-				assert.Error(t, err)
-				if err != nil {
-					assert.Contains(t, err.Error(), tt.wantErrSub)
-				}
-
-				return
-			}
-
-			assert.NoError(t, err)
-			if tt.check != nil {
-				tt.check(t, cfg)
-			}
-		})
-	}
-}
-
-func TestReadOrCreateConfigCreatesMissingDir(t *testing.T) {
-	// The config dir must be created traversable, otherwise writing the
-	// config file inside it fails with "permission denied" on first run.
-	path := filepath.Join(t.TempDir(), "agents", "config.yaml")
-
-	config, err := readOrCreateConfig(path)
-	require.NoError(t, err)
-	require.NotNil(t, config)
-
-	info, err := os.Stat(path)
-	require.NoError(t, err)
-	assert.Equal(t, int64(0), info.Size())
-
-	dirInfo, err := os.Stat(filepath.Dir(path))
-	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
-}
-
-func TestReadOrCreateConfigRunsRouterValidation(t *testing.T) {
-	tempDir := t.TempDir()
-	path := filepath.Join(tempDir, "config.yaml")
-
-	yaml := `agents:
-  dev:
-    kind: router
-    default_route: ghost
-    routes:
-      - agent: ghost
-        when: never
-      - agent: phantom
-        when: never
+	globalYAML := `
+default_agent: coder
+approval_mode: ask
+agents:
+  coder:
+    provider: gemini
+    model: gemini-test
+    tools: [core]
 `
+	require.NoError(t, os.WriteFile(globalPath, []byte(globalYAML), 0o600))
 
-	assert.NoError(t, os.WriteFile(path, []byte(yaml), 0o600))
+	localYAML := `
+approval_mode: auto
+agents:
+  reviewer:
+    provider: openrouter
+    model: moonshotai/kimi-k2.5
+    tools: [core, github]
+`
+	require.NoError(t, os.WriteFile(filepath.Join(workDir, LocalConfigFileName), []byte(localYAML), 0o600))
 
-	_, err := readOrCreateConfig(path)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "ghost")
+	cfg, err := Load(globalPath, workDir)
+	require.NoError(t, err)
+	require.Equal(t, "coder", cfg.DefaultAgent)
+	require.Equal(t, "auto", cfg.ApprovalMode)
+
+	_, coder, err := cfg.Agent("coder")
+	require.NoError(t, err)
+	require.Equal(t, "gemini-test", coder.Model)
+
+	_, reviewer, err := cfg.Agent("reviewer")
+	require.NoError(t, err)
+	require.Equal(t, "openrouter", reviewer.Provider)
 }

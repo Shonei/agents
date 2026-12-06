@@ -1,6 +1,6 @@
 .PHONY: build
 build:
-	go build -o bin/ ./...
+	go build -o bin/agents .
 
 .PHONY: lint
 lint:
@@ -12,4 +12,4 @@ lint-fix:
 
 .PHONY: test
 test:
-	go test -v ./...
+	go test -race ./...

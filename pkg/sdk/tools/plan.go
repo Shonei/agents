@@ -18,7 +18,7 @@ func (t *PlanTool) Name() string {
 }
 
 func (t *PlanTool) Description() string {
-	return "A global plan management tool for agent coordination. Use 'create' to initialize a plan with a title and overall description. Use 'add_step' to append actionable tasks (default status 'pending'). Use 'update_step' to change step status ('pending', 'in_progress', 'completed', 'blocked') or refine task descriptions as work progresses. Use 'remove_step' to delete a step, and 'list' to view the formatted plan structure. The global plan state is injected into all collaborating agents' prompts via {{ Plan }} to ensure seamless context tracking and progress alignment."
+	return "A global plan management tool for agent coordination. Use 'create' to initialize a plan with a title and overall description. Use 'add_step' to append actionable tasks (default status 'pending'). Use 'update_step' to change step status ('pending', 'in_progress', 'completed', 'blocked') or refine task descriptions as work progresses. Use 'remove_step' to delete a step, and 'list' to view the formatted plan structure. The current plan is shown to all collaborating agents so they stay aligned."
 }
 
 func (t *PlanTool) Init(_ map[string]string, _ *config.ConfigFactory) {

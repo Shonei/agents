@@ -27,7 +27,7 @@ The project consists of two main components:
 
 - `cmd/`: Cobra CLI commands (e.g., `add.go`, `engage.go`, `rag.go`).
 - `pkg/`: Core application logic.
-  - `pkg/sdk/`: The core agent SDK, handling interactions with the LLM (Gemini) and tool execution.
+  - `pkg/sdk/`: The core agent SDK, handling interactions with LLM providers (Gemini, OpenRouter) and tool execution.
   - `pkg/storage/`: Database interactions (DuckDB) for RAG and Audit logs.
   - `pkg/config/`: Configuration parsing and management.
   - `pkg/utils/`: Helper functions.

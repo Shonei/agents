@@ -35,7 +35,7 @@ func (b *BashTool) Description() string {
 		"- Exported environment variables, shell functions, and background jobs persist across calls and are automatically terminated when the session exits.\n" +
 		"- Output exceeding the maximum size limit (default 30 KB) is automatically truncated in the middle, keeping only the beginning and the end.\n" +
 		"- To avoid truncation and get the exact output you need, pipe commands through `head`, `tail`, `sed -n 'N,Mp'`, or `grep`/`rg`, or pass flags that write build artifacts to disk (e.g. `--outdir` / `-o`) instead of stdout.\n" +
-		"- By default, the user is prompted to confirm the execution and can choose to skip it (unless configured with require_confirmation: \"false\")."
+		"- By default, the user is prompted to confirm the execution and can choose to skip it (unless configured with require_confirmation: \"false\"). A skipped command returns exit code 1 with the output \"Skipped by user\"."
 }
 
 func (b *BashTool) Init(config map[string]string, _ *config.ConfigFactory) {

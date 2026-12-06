@@ -19,7 +19,7 @@ const (
 	DefaultConfigFileName = "config.yaml"
 	LocalConfigFileName   = ".agents.yaml"
 
-	DefaultSafetyGeminiModel     = "gemini-2.5-flash-lite"
+	DefaultSafetyGeminiModel     = gemini.ModelGemini38Flash
 	DefaultSafetyOpenRouterModel = "google/gemini-2.5-flash-lite"
 )
 

@@ -23,7 +23,7 @@ import (
 func main() {
 	prov := gemini.New(
 		gemini.WithAPIKey(os.Getenv(gemini.EnvAPIKey)),
-		gemini.WithModel(gemini.DefaultModel),
+		gemini.WithModel(gemini.ModelGemini4Neon),
 	)
 
 	// Fan-out events to both a console callback and an audit JSONL writer.

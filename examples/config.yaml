@@ -13,16 +13,16 @@ providers:
 # Fast/cheap classifier model used by `auto` mode to judge bash commands.
 safety_classifier:
   provider: gemini
-  model: gemini-2.5-flash-lite
+  model: gemini-3.8-flash
 
 agents:
   default:
     description: General-purpose coding & orchestration agent
     provider: gemini
-    model: gemini-3.1-pro-preview
+    model: gemini-4-neon
     thinking: medium
     max_steps: 100
-    max_context_tokens: 120000
+    max_context_tokens: 300000
     tools: [core, subagents]
     server_tools: [google_search, url_context]
     subagents: [researcher]
@@ -33,7 +33,7 @@ agents:
   researcher:
     description: Fast read-only codebase researcher
     provider: gemini
-    model: gemini-2.5-flash
+    model: gemini-3.8-flash
     tools: [view_file, list_dir]
     system_prompt: |
       You are a read-only codebase researcher. Inspect files and report concise findings.
@@ -41,7 +41,19 @@ agents:
   pr-reviewer:
     description: GitHub Pull Request reviewer
     provider: gemini
-    model: gemini-3.1-pro-preview
+    model: gemini-4-neon
     tools: [core, github]
     system_prompt: |
       You are a thorough Senior Software Engineer reviewing pull requests via github_pr_review.
+
+  kimicode:
+    description: Coding agent via OpenRouter Kimi
+    provider: openrouter
+    model: moonshotai/kimi-k2.7-code
+    thinking: medium
+    max_context_tokens: 150000
+    tools: [core, subagents]
+    server_tools: [web_search, web_fetch]
+    subagents: [researcher]
+    system_prompt: |
+      You are a senior software engineer pair-programming from the terminal.

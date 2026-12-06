@@ -19,9 +19,14 @@ import (
 
 const (
 	DefaultBaseURL   = "https://generativelanguage.googleapis.com"
-	DefaultModel     = "gemini-3.1-pro-preview"
 	DefaultMaxTokens = 8192
 	EnvAPIKey        = "GEMINI_API_KEY" //nolint:gosec
+
+	ModelGemini4Neon   = "gemini-4-neon"
+	ModelGemini4Argon  = "gemini-4-argon"
+	ModelGemini38Flash = "gemini-3.8-flash"
+
+	DefaultModel = ModelGemini4Neon
 
 	ThinkingLevelMinimal = "MINIMAL"
 	ThinkingLevelLow     = "LOW"

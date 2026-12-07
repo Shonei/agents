@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textarea"
@@ -70,6 +71,10 @@ type transcriptItem struct {
 	cachedAt int // width used for cached render
 }
 
+const ctrlCExitWindow = 1500 * time.Millisecond
+
+type ctrlCExpiredMsg struct{}
+
 // Model is the Bubble Tea model driving the interactive v2 TUI.
 type Model struct {
 	opts Options
@@ -110,6 +115,10 @@ type Model struct {
 	sessionUsage core.Usage
 	modelCalls   int
 	compactions  int
+
+	mouseEnabled bool
+	lastCtrlC    time.Time
+	nowFn        func() time.Time
 }
 
 type slashCommand struct {
@@ -123,6 +132,7 @@ var slashCommands = []slashCommand{
 	{name: "/sessions", desc: "Browse & resume sessions for this directory"},
 	{name: "/new", desc: "Start a fresh session"},
 	{name: "/mode", desc: "Set approval mode (/mode ask|auto|allow-all)"},
+	{name: "/mouse", desc: "Toggle in-app mouse wheel capture (off = native text selection)"},
 	{name: "/subagents", desc: "Switch to or inspect subagents (/subagents [id])"},
 	{name: "/main", desc: "Return to main orchestrator session view"},
 	{name: "/skills", desc: "List discovered skills"},
@@ -134,7 +144,7 @@ var slashCommands = []slashCommand{
 // New creates a new TUI Model.
 func New(opts Options) *Model {
 	ta := textarea.New()
-	ta.Placeholder = "Type a message... (Enter: send/steer | Ctrl+C: interrupt | Shift+Tab: mode | Ctrl+O: sessions)"
+	ta.Placeholder = "Type a message... (Enter: send/steer | Ctrl+C: interrupt/clear, ×2 quit | Shift+Tab: mode)"
 	ta.Prompt = "❯ "
 	ta.CharLimit = 0
 	ta.SetHeight(3)
@@ -150,6 +160,7 @@ func New(opts Options) *Model {
 		spinner:       sp,
 		hideThinking:  opts.HideThinking,
 		subagentViews: make(map[string]*subagentView),
+		nowFn:         time.Now,
 	}
 
 	m.seedTranscriptFromHistory()
@@ -157,10 +168,18 @@ func New(opts Options) *Model {
 	return m
 }
 
+func (m *Model) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+
+	return time.Now()
+}
+
 // Run starts the Bubble Tea program and blocks until the user exits.
 func Run(opts Options) error {
 	model := New(opts)
-	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion())
+	p := tea.NewProgram(model, tea.WithAltScreen())
 	if opts.Bridge != nil {
 		opts.Bridge.Attach(p)
 	}
@@ -226,6 +245,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.refreshViewport()
 
 		return m, cmd
+
+	case ctrlCExpiredMsg:
+		if !m.lastCtrlC.IsZero() && m.now().Sub(m.lastCtrlC) >= ctrlCExitWindow {
+			m.lastCtrlC = time.Time{}
+		}
+
+		return m, nil
+
+	case tea.MouseMsg:
+		// Route mouse events strictly to the viewport so wheel scrolling never reaches the input box.
+		var vpCmd tea.Cmd
+		m.viewport, vpCmd = m.viewport.Update(msg)
+
+		return m, vpCmd
 
 	case tea.KeyMsg:
 		return m.handleKey(msg)
@@ -372,19 +405,20 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	// Reset pending double-Ctrl+C exit window on any non-Ctrl+C key.
+	if msg.String() != "ctrl+c" {
+		m.lastCtrlC = time.Time{}
+	}
+
+	// Drop unparsed SGR mouse escape sequences so they never leak into the input box.
+	if isLeakedMouseSequence(msg) {
+		return m, nil
+	}
+
 	// 3. Global shortcuts.
 	switch msg.String() {
 	case "ctrl+c":
-		if m.opts.Session != nil && m.opts.Session.State() == runtime.StateRunning {
-			m.opts.Session.Interrupt("interrupted by user (Ctrl+C)")
-			m.appendLine(systemNoteStyle.Render("⏸ Interrupt requested — pausing loop. Type new context and press Enter to resume."))
-			m.refreshViewport()
-
-			return m, nil
-		}
-		m.shutdown()
-
-		return m, tea.Quit
+		return m.handleCtrlC()
 
 	case "ctrl+q":
 		m.shutdown()
@@ -436,6 +470,30 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.viewport, vpCmd = m.viewport.Update(msg)
 
 		return m, vpCmd
+
+	case "ctrl+u":
+		m.viewport.HalfPageUp()
+
+		return m, nil
+
+	case "ctrl+d":
+		m.viewport.HalfPageDown()
+
+		return m, nil
+
+	case "up":
+		if m.input.LineCount() <= 1 {
+			m.viewport.ScrollUp(3)
+
+			return m, nil
+		}
+
+	case "down":
+		if m.input.LineCount() <= 1 {
+			m.viewport.ScrollDown(3)
+
+			return m, nil
+		}
 
 	case "alt+enter":
 		text := strings.TrimSpace(m.input.Value())
@@ -534,6 +592,7 @@ func (m *Model) startTurnCmd(text string) tea.Cmd {
 		}
 	}
 	m.refreshViewport()
+	m.viewport.GotoBottom()
 
 	sess := m.opts.Session
 
@@ -554,6 +613,44 @@ func (m *Model) resumeTurnCmd(text string) tea.Cmd {
 
 		return turnFinishedMsg{err: err}
 	}
+}
+
+func (m *Model) handleCtrlC() (tea.Model, tea.Cmd) {
+	now := m.now()
+	if !m.lastCtrlC.IsZero() && now.Sub(m.lastCtrlC) <= ctrlCExitWindow {
+		m.shutdown()
+
+		return m, tea.Quit
+	}
+
+	m.lastCtrlC = now
+	if m.input.Value() != "" {
+		m.input.Reset()
+	}
+
+	if m.opts.Session != nil && m.opts.Session.State() == runtime.StateRunning {
+		m.opts.Session.Interrupt("interrupted by user (Ctrl+C)")
+		m.appendLine(systemNoteStyle.Render("⏸ Interrupt requested — pausing loop. Press Ctrl+C again to exit, or type new context and press Enter to resume."))
+		m.refreshViewport()
+	}
+
+	return m, tea.Tick(ctrlCExitWindow, func(time.Time) tea.Msg {
+		return ctrlCExpiredMsg{}
+	})
+}
+
+func isLeakedMouseSequence(msg tea.KeyMsg) bool {
+	if msg.Type != tea.KeyRunes || len(msg.Runes) < 4 {
+		return false
+	}
+
+	// Unparsed SGR mouse sequence fragments look like `[<64;10;20M` or `[<65;10;20m`.
+	if msg.Runes[0] != '[' || msg.Runes[1] != '<' {
+		return false
+	}
+	last := msg.Runes[len(msg.Runes)-1]
+
+	return last == 'M' || last == 'm'
 }
 
 func (m *Model) handleSlashCommand(cmdLine string) tea.Cmd {
@@ -620,17 +717,32 @@ func (m *Model) handleSlashCommand(cmdLine string) tea.Cmd {
 		}
 		m.refreshViewport()
 
+	case "/mouse":
+		m.mouseEnabled = !m.mouseEnabled
+		if m.mouseEnabled {
+			m.appendLine(systemNoteStyle.Render("Mouse wheel capture enabled (hold Shift/Option to select text; run /mouse to disable)."))
+			m.refreshViewport()
+
+			return tea.EnableMouseCellMotion
+		}
+		m.appendLine(systemNoteStyle.Render("Mouse wheel capture disabled (native text selection enabled; scroll with ↑/↓, PgUp/PgDn, Ctrl+U/Ctrl+D)."))
+		m.refreshViewport()
+
+		return tea.DisableMouse
+
 	case "/help":
 		help := strings.Join([]string{
 			"Shortcuts:",
 			"  Enter        Send message / Steer running agent / Resume paused agent",
 			"  Alt+Enter    Interrupt running step & steer immediately",
-			"  Ctrl+C       Interrupt running loop (or quit when idle)",
+			"  Ctrl+C       Interrupt running loop & clear input (press twice to quit)",
 			"  Shift+Tab    Cycle approval mode (ASK -> AUTO -> ALLOW-ALL)",
+			"  ↑/↓          Scroll transcript (when input is single-line)",
+			"  PgUp/PgDn    Page scroll transcript (Ctrl+U / Ctrl+D for half-page)",
 			"  Ctrl+O       Open session picker for current directory",
 			"  Ctrl+G       Open subagent switcher (Esc returns to main)",
 			"  Ctrl+T       Toggle thinking blocks",
-			"Commands: /agent [name], /context, /new, /sessions, /subagents [id], /main, /skills, /mode <ask|auto|allow-all>, /clear, /quit",
+			"Commands: /agent [name], /context, /new, /sessions, /subagents [id], /main, /skills, /mode <ask|auto|allow-all>, /mouse, /clear, /quit",
 		}, "\n")
 		m.appendLine(systemNoteStyle.Render(help))
 		m.refreshViewport()
@@ -1049,8 +1161,11 @@ func (m *Model) refreshViewport() {
 		lines = append(lines, assistantLabelStyle.Render(assistantLabel)+"\n"+rendered)
 	}
 
+	wasAtBottom := m.viewport.AtBottom() || m.viewport.TotalLineCount() == 0
 	m.viewport.SetContent(strings.Join(lines, "\n\n"))
-	m.viewport.GotoBottom()
+	if wasAtBottom {
+		m.viewport.GotoBottom()
+	}
 }
 
 // View renders the full TUI layout.
@@ -1113,10 +1228,12 @@ func (m *Model) View() string {
 	if badge := m.subagentBadge(); badge != "" {
 		statusParts = append(statusParts, badge)
 	}
-	if m.activeSubagentID != "" {
+	if !m.lastCtrlC.IsZero() && m.now().Sub(m.lastCtrlC) < ctrlCExitWindow {
+		statusParts = append(statusParts, warningTextStyle.Render("Press Ctrl+C again to exit"))
+	} else if m.activeSubagentID != "" {
 		statusParts = append(statusParts, "Enter: send to subagent  Alt+Enter: interrupt & steer  Esc: main  Ctrl+G: switch")
 	} else {
-		statusParts = append(statusParts, "Ctrl+C: interrupt/quit  Shift+Tab: mode  Ctrl+O: sessions  Ctrl+G: subagents  /help")
+		statusParts = append(statusParts, "Ctrl+C: interrupt/clear (×2 quit)  Shift+Tab: mode  Ctrl+O: sessions  Ctrl+G: subagents  /help")
 	}
 	status := statusBarStyle.Width(m.width).Render(strings.Join(statusParts, "  │  "))
 

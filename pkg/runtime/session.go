@@ -45,20 +45,21 @@ const (
 
 // Config configures a v2 runtime Session.
 type Config struct {
-	ID                 string
-	Provider           provider.Provider
-	SystemPrompt       string
-	Tools              *tool.Registry
-	ServerTools        []core.ServerTool
-	Skills             *skill.Registry
-	Sink               core.EventSink
-	Approval           tool.ApprovalGate
-	WorkDir            string
-	Streaming          *bool // nil defaults to true
-	MaxSteps           int
-	MaxToolConcurrency int
-	Middleware         []Middleware
-	EnvValues          map[string]any
+	ID                         string
+	Provider                   provider.Provider
+	SystemPrompt               string
+	Tools                      *tool.Registry
+	ServerTools                []core.ServerTool
+	Skills                     *skill.Registry
+	Sink                       core.EventSink
+	Approval                   tool.ApprovalGate
+	WorkDir                    string
+	DisableProjectInstructions bool
+	Streaming                  *bool // nil defaults to true
+	MaxSteps                   int
+	MaxToolConcurrency         int
+	Middleware                 []Middleware
+	EnvValues                  map[string]any
 }
 
 // TurnResult summarizes the outcome of a RunTurn or Resume call.
@@ -74,20 +75,21 @@ type TurnResult struct {
 // It is completely decoupled from CLI stdin/stdout so it can power both
 // interactive terminals and HTTP/SSE/WebSocket APIs.
 type Session struct {
-	id           string
-	provider     provider.Provider
-	systemPrompt string
-	tools        *tool.Registry
-	executor     *tool.Executor
-	serverTools  []core.ServerTool
-	skills       *skill.Registry
-	sink         core.EventSink
-	approval     tool.ApprovalGate
-	workDir      string
-	streaming    bool
-	maxSteps     int
-	middleware   []Middleware
-	envValues    map[string]any
+	id                  string
+	provider            provider.Provider
+	systemPrompt        string
+	projectInstructions string
+	tools               *tool.Registry
+	executor            *tool.Executor
+	serverTools         []core.ServerTool
+	skills              *skill.Registry
+	sink                core.EventSink
+	approval            tool.ApprovalGate
+	workDir             string
+	streaming           bool
+	maxSteps            int
+	middleware          []Middleware
+	envValues           map[string]any
 
 	sessionCtx    context.Context
 	sessionCancel context.CancelFunc
@@ -144,26 +146,34 @@ func NewSession(cfg Config) (*Session, error) {
 		envValues[k] = v
 	}
 
+	var projectInstructions string
+	if cfg.WorkDir != "" && !cfg.DisableProjectInstructions {
+		if instrFiles, loadErr := LoadProjectInstructions(cfg.WorkDir); loadErr == nil {
+			projectInstructions = FormatInstructions(instrFiles)
+		}
+	}
+
 	sCtx, sCancel := context.WithCancel(context.Background())
 
 	return &Session{
-		id:            id,
-		provider:      cfg.Provider,
-		systemPrompt:  cfg.SystemPrompt,
-		tools:         toolReg,
-		executor:      tool.NewExecutor(toolReg, cfg.MaxToolConcurrency),
-		serverTools:   append([]core.ServerTool(nil), cfg.ServerTools...),
-		skills:        cfg.Skills,
-		sink:          sink,
-		approval:      cfg.Approval,
-		workDir:       cfg.WorkDir,
-		streaming:     streaming,
-		maxSteps:      maxSteps,
-		middleware:    append([]Middleware(nil), cfg.Middleware...),
-		envValues:     envValues,
-		sessionCtx:    sCtx,
-		sessionCancel: sCancel,
-		state:         StateIdle,
+		id:                  id,
+		provider:            cfg.Provider,
+		systemPrompt:        cfg.SystemPrompt,
+		projectInstructions: projectInstructions,
+		tools:               toolReg,
+		executor:            tool.NewExecutor(toolReg, cfg.MaxToolConcurrency),
+		serverTools:         append([]core.ServerTool(nil), cfg.ServerTools...),
+		skills:              cfg.Skills,
+		sink:                sink,
+		approval:            cfg.Approval,
+		workDir:             cfg.WorkDir,
+		streaming:           streaming,
+		maxSteps:            maxSteps,
+		middleware:          append([]Middleware(nil), cfg.Middleware...),
+		envValues:           envValues,
+		sessionCtx:          sCtx,
+		sessionCancel:       sCancel,
+		state:               StateIdle,
 	}, nil
 }
 
@@ -616,21 +626,23 @@ func (s *Session) executeTools(
 }
 
 func (s *Session) buildSystemPrompt() string {
-	base := strings.TrimSpace(s.systemPrompt)
-	if s.skills == nil {
-		return base
+	var sections []string
+
+	if base := strings.TrimSpace(s.systemPrompt); base != "" {
+		sections = append(sections, base)
 	}
 
-	skillSection := s.skills.FormatPromptSection()
-	if skillSection == "" {
-		return base
+	if s.projectInstructions != "" {
+		sections = append(sections, s.projectInstructions)
 	}
 
-	if base == "" {
-		return skillSection
+	if s.skills != nil {
+		if skillSection := s.skills.FormatPromptSection(); skillSection != "" {
+			sections = append(sections, skillSection)
+		}
 	}
 
-	return base + "\n\n" + skillSection
+	return strings.Join(sections, "\n\n")
 }
 
 func (s *Session) beginStep(parentCtx context.Context) (context.Context, context.CancelFunc) {

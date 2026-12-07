@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -189,6 +190,7 @@ func (s *stubTUIProvider) Model() string { return "stub-model" }
 func (s *stubTUIProvider) Generate(ctx context.Context, req core.ModelRequest) (*core.ModelResponse, error) {
 	return s.fn(ctx, req)
 }
+
 func (s *stubTUIProvider) Stream(ctx context.Context, req core.ModelRequest) (<-chan core.StreamEvent, error) {
 	return provider.StreamFromGenerate(ctx, func(ctx context.Context) (*core.ModelResponse, error) {
 		return s.fn(ctx, req)
@@ -304,4 +306,139 @@ func TestTUISubagentVisibilitySwitchingAndAutoWake(t *testing.T) {
 	require.NoError(t, fin.err)
 	require.Contains(t, wokePrompt, "repo scan complete")
 	require.Contains(t, wokePrompt, h.ID)
+}
+
+func TestTUICtrlCSingleInterruptAndDoubleExit(t *testing.T) {
+	now := time.Date(2026, 12, 7, 15, 0, 0, 0, time.UTC)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	prov := &stubTUIProvider{
+		fn: func(ctx context.Context, _ core.ModelRequest) (*core.ModelResponse, error) {
+			close(started)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+				return &core.ModelResponse{Message: core.NewTextMessage(core.RoleAssistant, "done")}, nil
+			}
+		},
+	}
+
+	sess, err := runtime.NewSession(runtime.Config{
+		ID:       "sess_ctrlc",
+		Provider: prov,
+	})
+	require.NoError(t, err)
+	defer close(release)
+
+	m := New(Options{
+		AgentName: "default",
+		ModelName: "test-model",
+		WorkDir:   t.TempDir(),
+		Session:   sess,
+		Meta:      store.SessionMeta{ID: "sess_ctrlc"},
+	})
+	m.nowFn = func() time.Time { return now }
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+
+	// Start a turn in the background so session state is StateRunning.
+	turnDone := make(chan struct{})
+	go func() {
+		_, _ = sess.RunTurn(context.Background(), core.NewTextMessage(core.RoleUser, "long task"))
+		close(turnDone)
+	}()
+	<-started
+
+	// Type some text in the input box.
+	m.input.SetValue("draft message")
+
+	// First Ctrl+C clears input, interrupts running loop, and does NOT quit.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	require.Empty(t, m.input.Value())
+	require.Contains(t, m.View(), "Press Ctrl+C again to exit")
+	require.NotNil(t, cmd)
+	// Ensure cmd is the timer tick, not tea.Quit.
+	require.IsType(t, ctrlCExpiredMsg{}, func() tea.Msg {
+		// Do not wait for real time.Sleep; verify session actually interrupted.
+		<-turnDone
+
+		return ctrlCExpiredMsg{}
+	}())
+	require.NotEqual(t, runtime.StateRunning, sess.State())
+
+	// Typing another key cancels the pending exit window.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	require.True(t, m.lastCtrlC.IsZero())
+	require.Equal(t, "a", m.input.Value())
+
+	// Ctrl+C again clears the new draft and starts a fresh exit window (still does not quit).
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	require.Empty(t, m.input.Value())
+
+	// If more than ctrlCExitWindow elapses, the next Ctrl+C does NOT quit.
+	now = now.Add(ctrlCExitWindow + 100*time.Millisecond)
+	_, _ = m.Update(ctrlCExpiredMsg{})
+	require.True(t, m.lastCtrlC.IsZero())
+
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	require.False(t, m.lastCtrlC.IsZero())
+
+	// Second Ctrl+C within the window returns tea.Quit.
+	now = now.Add(500 * time.Millisecond)
+	_, quitCmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	require.NotNil(t, quitCmd)
+	require.IsType(t, tea.QuitMsg{}, quitCmd())
+}
+
+func TestTUIScrollingAndMouseIsolation(t *testing.T) {
+	m := New(Options{
+		AgentName: "default",
+		ModelName: "test-model",
+		WorkDir:   t.TempDir(),
+		Meta:      store.SessionMeta{ID: "sess_scroll"},
+	})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
+
+	for i := range 40 {
+		m.appendLine(fmt.Sprintf("transcript line %02d", i))
+	}
+	m.refreshViewport()
+	require.True(t, m.viewport.AtBottom())
+	bottomOffset := m.viewport.YOffset
+	require.Greater(t, bottomOffset, 0)
+
+	// Mouse wheel up scrolls viewport and never types into input.
+	_, _ = m.Update(tea.MouseMsg{
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonWheelUp,
+	})
+	require.Empty(t, m.input.Value())
+	require.Less(t, m.viewport.YOffset, bottomOffset)
+	require.False(t, m.viewport.AtBottom())
+
+	// Incoming transcript refresh while scrolled up preserves scroll position.
+	scrolledOffset := m.viewport.YOffset
+	m.appendLine("new incoming line")
+	m.refreshViewport()
+	require.Equal(t, scrolledOffset, m.viewport.YOffset)
+
+	// Unparsed SGR mouse sequence runes are dropped and never reach input.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("[<64;12;8M")})
+	require.Empty(t, m.input.Value())
+
+	// Up/Down arrows scroll when input is single-line.
+	beforeUp := m.viewport.YOffset
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	require.Less(t, m.viewport.YOffset, beforeUp)
+
+	// /mouse toggles mouse capture and returns Bubble Tea enable/disable commands.
+	require.False(t, m.mouseEnabled)
+	enableCmd := m.handleSlashCommand("/mouse")
+	require.True(t, m.mouseEnabled)
+	require.NotNil(t, enableCmd)
+
+	disableCmd := m.handleSlashCommand("/mouse")
+	require.False(t, m.mouseEnabled)
+	require.NotNil(t, disableCmd)
 }

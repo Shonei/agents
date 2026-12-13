@@ -4,7 +4,7 @@ Context and development guidelines for AI coding assistants working on the `agen
 
 ## Project Overview
 
-`agents` is a pure-Go AI agent SDK and interactive Bubble Tea TUI CLI. It supports pluggable event-driven agent loops, mid-loop interruption and steering, parallel tool calling, async multi-subagent orchestration with mailboxes, progressive-disclosure skills, smart `auto`-mode bash safety classification, and per-directory file-based session persistence.
+`agents` is a pure-Go AI agent SDK and interactive Bubble Tea TUI CLI. It supports pluggable event-driven agent loops, mid-loop interruption and steering, sequential tool calling, async multi-subagent orchestration with mailboxes, progressive-disclosure skills, smart `auto`-mode bash safety classification, and per-directory file-based session persistence.
 
 ## Tech Stack
 

@@ -57,7 +57,6 @@ type Config struct {
 	DisableProjectInstructions bool
 	Streaming                  *bool // nil defaults to true
 	MaxSteps                   int
-	MaxToolConcurrency         int
 	Middleware                 []Middleware
 	EnvValues                  map[string]any
 }
@@ -161,7 +160,7 @@ func NewSession(cfg Config) (*Session, error) {
 		systemPrompt:        cfg.SystemPrompt,
 		projectInstructions: projectInstructions,
 		tools:               toolReg,
-		executor:            tool.NewExecutor(toolReg, cfg.MaxToolConcurrency),
+		executor:            tool.NewExecutor(toolReg),
 		serverTools:         append([]core.ServerTool(nil), cfg.ServerTools...),
 		skills:              cfg.Skills,
 		sink:                sink,

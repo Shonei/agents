@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/Shonei/agents/pkg/core"
 	"github.com/Shonei/agents/pkg/tool"
 )
 
@@ -106,4 +107,57 @@ func TestBashPersistenceAndCancellation(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, res.IsError)
 	require.Contains(t, res.Content, "nested")
+}
+
+func TestBatchWriteAndEditSameFileDeterministic(t *testing.T) {
+	dir := t.TempDir()
+	env := tool.Env{
+		WorkDir:  dir,
+		Approval: tool.AutoApproveGate{},
+	}
+
+	reg := tool.NewRegistry()
+	bashTool := RegisterCore(reg, Config{RequireConfirmation: false})
+	defer func() { _ = bashTool.Close() }()
+
+	exec := tool.NewExecutor(reg)
+
+	// Multiple mutating calls to the same path in a single batch must run in order.
+	calls := []core.ToolUseBlock{
+		{
+			ID:    "1",
+			Name:  "write_to_file",
+			Input: json.RawMessage(`{"path":"target.txt","content":"alpha\nbeta\ngamma\n"}`),
+		},
+		{
+			ID:    "2",
+			Name:  "str_replace_editor",
+			Input: json.RawMessage(`{"path":"target.txt","old_str":"alpha","new_str":"ALPHA"}`),
+		},
+		{
+			ID:    "3",
+			Name:  "str_replace_editor",
+			Input: json.RawMessage(`{"path":"target.txt","old_str":"gamma","new_str":"GAMMA"}`),
+		},
+		{
+			ID:    "4",
+			Name:  "write_to_file",
+			Input: json.RawMessage(`{"path":"other.txt","content":"independent"}`),
+		},
+	}
+
+	outcomes := exec.ExecuteBatch(context.Background(), env, calls)
+	require.Len(t, outcomes, 4)
+	for _, oc := range outcomes {
+		require.NoError(t, oc.Err)
+		require.False(t, oc.Result.IsError, "call %s failed: %s", oc.Call.ID, oc.Result.Content)
+	}
+
+	data, err := os.ReadFile(filepath.Join(dir, "target.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "ALPHA\nbeta\nGAMMA\n", string(data))
+
+	other, err := os.ReadFile(filepath.Join(dir, "other.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "independent", string(other))
 }

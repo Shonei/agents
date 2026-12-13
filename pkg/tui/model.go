@@ -94,6 +94,7 @@ type Model struct {
 	hideThinking   bool
 
 	pendingApproval *approvalPromptMsg
+	approvalQueue   []approvalPromptMsg
 
 	pickingSession bool
 	sessionList    []store.SessionMeta
@@ -227,8 +228,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case approvalPromptMsg:
-		copyMsg := msg
-		m.pendingApproval = &copyMsg
+		if msg.ctx != nil && msg.ctx.Err() != nil {
+			return m, nil
+		}
+		if m.pendingApproval == nil {
+			copyMsg := msg
+			m.pendingApproval = &copyMsg
+		} else {
+			m.approvalQueue = append(m.approvalQueue, msg)
+		}
 		m.resize()
 		m.refreshViewport()
 
@@ -236,6 +244,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case turnFinishedMsg:
 		m.turnInFlight = false
+		m.drainApprovals(tool.ApprovalAbort)
 		m.flushStreams()
 		if msg.err != nil {
 			m.appendLine(toolErrStyle.Render("Error: " + msg.err.Error()))
@@ -864,8 +873,44 @@ func (m *Model) resolveApproval(dec tool.ApprovalDecision) {
 	default:
 	}
 
+	if dec == tool.ApprovalAbort {
+		m.drainApprovals(tool.ApprovalAbort)
+	} else {
+		m.advanceApprovalQueue()
+	}
+
 	m.resize()
 	m.refreshViewport()
+}
+
+func (m *Model) advanceApprovalQueue() {
+	for len(m.approvalQueue) > 0 {
+		next := m.approvalQueue[0]
+		m.approvalQueue = m.approvalQueue[1:]
+		if next.ctx != nil && next.ctx.Err() != nil {
+			continue
+		}
+		m.pendingApproval = &next
+
+		return
+	}
+}
+
+func (m *Model) drainApprovals(dec tool.ApprovalDecision) {
+	if m.pendingApproval != nil {
+		select {
+		case m.pendingApproval.replyCh <- dec:
+		default:
+		}
+		m.pendingApproval = nil
+	}
+	for _, queued := range m.approvalQueue {
+		select {
+		case queued.replyCh <- dec:
+		default:
+		}
+	}
+	m.approvalQueue = nil
 }
 
 func (m *Model) openSessionPicker() {
@@ -918,6 +963,7 @@ func (m *Model) switchToAgent(agentName string) {
 	}
 
 	m.persistSession()
+	m.drainApprovals(tool.ApprovalAbort)
 	if m.opts.Subagents != nil {
 		m.opts.Subagents.StopAll()
 	}
@@ -985,6 +1031,7 @@ func (m *Model) switchSession(resumeID string) {
 	}
 
 	m.persistSession()
+	m.drainApprovals(tool.ApprovalAbort)
 	if m.opts.Subagents != nil {
 		m.opts.Subagents.StopAll()
 	}
@@ -1044,6 +1091,7 @@ func (m *Model) persistSession() {
 
 func (m *Model) shutdown() {
 	m.persistSession()
+	m.drainApprovals(tool.ApprovalAbort)
 	if m.opts.Subagents != nil {
 		m.opts.Subagents.StopAll()
 	}
@@ -1249,7 +1297,11 @@ func (m *Model) View() string {
 func (m *Model) renderApprovalOverlay() string {
 	req := m.pendingApproval.req
 	var b strings.Builder
-	fmt.Fprintf(&b, "Approval required: %s\n", req.Summary)
+	if n := len(m.approvalQueue); n > 0 {
+		fmt.Fprintf(&b, "Approval required (+%d more pending): %s\n", n, req.Summary)
+	} else {
+		fmt.Fprintf(&b, "Approval required: %s\n", req.Summary)
+	}
 	if reason, ok := req.Details["safety_reason"].(string); ok && reason != "" {
 		b.WriteString(warningTextStyle.Render("Safety classifier: "+reason) + "\n")
 	}

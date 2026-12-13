@@ -442,3 +442,60 @@ func TestTUIScrollingAndMouseIsolation(t *testing.T) {
 	require.False(t, m.mouseEnabled)
 	require.NotNil(t, disableCmd)
 }
+
+func TestTUIApprovalQueueFIFOAndAbort(t *testing.T) {
+	m := New(Options{
+		AgentName: "default",
+		ModelName: "test-model",
+		WorkDir:   t.TempDir(),
+		Meta:      store.SessionMeta{ID: "sess_approval_q"},
+	})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	ch1 := make(chan tool.ApprovalDecision, 1)
+	ch2 := make(chan tool.ApprovalDecision, 1)
+	ch3 := make(chan tool.ApprovalDecision, 1)
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, _ = m.Update(approvalPromptMsg{
+		ctx:     context.Background(),
+		req:     tool.ApprovalRequest{ToolName: "write_to_file", Summary: "Write a.txt"},
+		replyCh: ch1,
+	})
+	// Queued prompt with already-canceled context should be ignored.
+	_, _ = m.Update(approvalPromptMsg{
+		ctx:     canceledCtx,
+		req:     tool.ApprovalRequest{ToolName: "write_to_file", Summary: "Write stale.txt"},
+		replyCh: make(chan tool.ApprovalDecision, 1),
+	})
+	_, _ = m.Update(approvalPromptMsg{
+		ctx:     context.Background(),
+		req:     tool.ApprovalRequest{ToolName: "write_to_file", Summary: "Write b.txt"},
+		replyCh: ch2,
+	})
+	_, _ = m.Update(approvalPromptMsg{
+		ctx:     context.Background(),
+		req:     tool.ApprovalRequest{ToolName: "write_to_file", Summary: "Write c.txt"},
+		replyCh: ch3,
+	})
+
+	require.NotNil(t, m.pendingApproval)
+	require.Equal(t, "Write a.txt", m.pendingApproval.req.Summary)
+	require.Len(t, m.approvalQueue, 2)
+	require.Contains(t, m.View(), "+2 more pending")
+
+	// Allow first prompt -> advances to second.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	require.Equal(t, tool.ApprovalAllow, <-ch1)
+	require.NotNil(t, m.pendingApproval)
+	require.Equal(t, "Write b.txt", m.pendingApproval.req.Summary)
+	require.Len(t, m.approvalQueue, 1)
+
+	// Abort second prompt -> aborts both second and queued third.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	require.Equal(t, tool.ApprovalAbort, <-ch2)
+	require.Equal(t, tool.ApprovalAbort, <-ch3)
+	require.Nil(t, m.pendingApproval)
+	require.Empty(t, m.approvalQueue)
+}

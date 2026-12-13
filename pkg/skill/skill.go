@@ -40,7 +40,9 @@ type Skill struct {
 	AlwaysOn     bool     `json:"always_on,omitempty"`
 	AllowedTools []string `json:"allowed_tools,omitempty"`
 	Scope        string   `json:"scope"`
-	Body         string   `json:"-"`
+	// Dir is the absolute filesystem directory containing this skill (empty for non-disk sources).
+	Dir  string `json:"dir,omitempty"`
+	Body string `json:"-"`
 
 	// Files lists relative paths of bundled resources (excluding SKILL.md).
 	Files []string `json:"files,omitempty"`

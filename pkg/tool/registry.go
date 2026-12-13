@@ -112,22 +112,16 @@ type CallOutcome struct {
 	Err    error
 }
 
-// Executor runs batches of tool calls with bounded concurrency while preserving
-// deterministic result ordering and clean cancellation semantics.
+// Executor runs batches of tool calls sequentially in submission order with
+// clean cancellation and abort semantics.
 type Executor struct {
-	Registry       *Registry
-	MaxConcurrency int
+	Registry *Registry
 }
 
 // NewExecutor creates an Executor for the given Registry.
-func NewExecutor(reg *Registry, maxConcurrency int) *Executor {
-	if maxConcurrency <= 0 {
-		maxConcurrency = 8
-	}
-
+func NewExecutor(reg *Registry) *Executor {
 	return &Executor{
-		Registry:       reg,
-		MaxConcurrency: maxConcurrency,
+		Registry: reg,
 	}
 }
 
@@ -189,51 +183,37 @@ func (e *Executor) ExecuteOne(ctx context.Context, env Env, call core.ToolUseBlo
 	return CallOutcome{Call: call, Result: res}
 }
 
-// ExecuteBatch runs all calls concurrently (up to MaxConcurrency) and returns
-// outcomes in the exact same order as calls.
+// ExecuteBatch runs all calls sequentially in submission order. If a call is
+// aborted or ctx is cancelled, remaining calls are not executed and receive
+// synthetic error outcomes so conversation history invariants remain valid.
 func (e *Executor) ExecuteBatch(ctx context.Context, env Env, calls []core.ToolUseBlock) []CallOutcome {
 	outcomes := make([]CallOutcome, len(calls))
 	if len(calls) == 0 {
 		return outcomes
 	}
 
-	if len(calls) == 1 || e.MaxConcurrency == 1 {
-		for i, c := range calls {
-			outcomes[i] = e.ExecuteOne(ctx, env, c)
-		}
-
-		return outcomes
-	}
-
-	sem := make(chan struct{}, e.MaxConcurrency)
-	var wg sync.WaitGroup
-
+	var stopErr error
 	for i, c := range calls {
-		wg.Add(1)
-		go func(idx int, call core.ToolUseBlock) {
-			defer wg.Done()
-
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				outcomes[idx] = CallOutcome{
-					Call: call,
-					Result: core.ToolResult{
-						Content: "tool execution interrupted",
-						IsError: true,
-					},
-					Err: ctx.Err(),
-				}
-
-				return
+		if stopErr != nil {
+			outcomes[i] = CallOutcome{
+				Call: c,
+				Result: core.ToolResult{
+					Content: fmt.Sprintf("tool execution interrupted: %v", stopErr),
+					IsError: true,
+				},
+				Err: stopErr,
 			}
 
-			outcomes[idx] = e.ExecuteOne(ctx, env, call)
-		}(i, c)
-	}
+			continue
+		}
 
-	wg.Wait()
+		oc := e.ExecuteOne(ctx, env, c)
+		outcomes[i] = oc
+
+		if oc.Err != nil && (errors.Is(oc.Err, ErrAborted) || errors.Is(oc.Err, context.Canceled) || errors.Is(oc.Err, context.DeadlineExceeded)) {
+			stopErr = oc.Err
+		}
+	}
 
 	return outcomes
 }

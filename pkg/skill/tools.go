@@ -58,15 +58,25 @@ func NewLoadSkillTool(skills *Registry) tool.Tool {
 
 			var b strings.Builder
 			fmt.Fprintf(&b, "# Skill: %s\n", s.Name)
+			if s.Scope != "" {
+				fmt.Fprintf(&b, "Scope: %s\n", s.Scope)
+			}
 			if s.Version != "" {
 				fmt.Fprintf(&b, "Version: %s\n", s.Version)
+			}
+			if s.Dir != "" {
+				fmt.Fprintf(&b, "Directory: %s\n", s.Dir)
 			}
 			b.WriteString("\n")
 			b.WriteString(s.Body)
 
 			if len(s.Files) > 0 {
 				b.WriteString("\n\n## Bundled Files\n")
-				b.WriteString("Use `read_skill_file` to inspect any of these files:\n")
+				if s.Dir != "" {
+					b.WriteString("Use `read_skill_file` to inspect these files, or access them relative to `Directory` above:\n")
+				} else {
+					b.WriteString("Use `read_skill_file` to inspect any of these files:\n")
+				}
 				for _, f := range s.Files {
 					fmt.Fprintf(&b, "- %s\n", f)
 				}

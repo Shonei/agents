@@ -3,6 +3,8 @@ package skill
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"testing/fstest"
 
@@ -74,6 +76,8 @@ func TestSkillRegistryPrecedenceAndTools(t *testing.T) {
 	res, err := loadTool.Execute(context.Background(), tool.Env{}, json.RawMessage(`{"name":"review"}`))
 	require.NoError(t, err)
 	require.False(t, res.IsError)
+	require.Contains(t, res.Content, "Scope: embedded")
+	require.NotContains(t, res.Content, "Directory:")
 	require.Contains(t, res.Content, "Check tests first.")
 	require.Contains(t, res.Content, "checklist.md")
 
@@ -88,4 +92,39 @@ func TestSkillRegistryPrecedenceAndTools(t *testing.T) {
 	res, err = readTool.Execute(context.Background(), tool.Env{}, json.RawMessage(`{"name":"review","path":"../deploy/SKILL.md"}`))
 	require.NoError(t, err)
 	require.True(t, res.IsError)
+}
+
+func TestDirSourceExposesDirectoryInLoadSkill(t *testing.T) {
+	skillsRoot := t.TempDir()
+	skillDir := filepath.Join(skillsRoot, "release")
+	scriptsDir := filepath.Join(skillDir, "scripts")
+	require.NoError(t, os.MkdirAll(scriptsDir, 0o755))
+
+	skillMD := "---\nname: release\ndescription: Release workflow\nversion: \"1.2.0\"\n---\nRun scripts/tag.sh.\n"
+	require.NoError(t, os.WriteFile(filepath.Join(skillDir, SkillFileName), []byte(skillMD), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(scriptsDir, "tag.sh"), []byte("#!/bin/sh\necho tag\n"), 0o600))
+
+	reg, err := NewRegistry(DirSource{Dir: skillsRoot, Scope: ScopeGlobal})
+	require.NoError(t, err)
+
+	s, ok := reg.Get("release")
+	require.True(t, ok)
+	expectedDir, err := filepath.Abs(skillDir)
+	require.NoError(t, err)
+	require.Equal(t, expectedDir, s.Dir)
+
+	treg := tool.NewRegistry()
+	RegisterTools(treg, reg)
+
+	loadTool, ok := treg.Get(ToolLoadSkill)
+	require.True(t, ok)
+
+	res, err := loadTool.Execute(context.Background(), tool.Env{}, json.RawMessage(`{"name":"release"}`))
+	require.NoError(t, err)
+	require.False(t, res.IsError)
+	require.Contains(t, res.Content, "Scope: global")
+	require.Contains(t, res.Content, "Version: 1.2.0")
+	require.Contains(t, res.Content, "Directory: "+expectedDir)
+	require.Contains(t, res.Content, "scripts/tag.sh")
+	require.Contains(t, res.Content, "relative to `Directory`")
 }

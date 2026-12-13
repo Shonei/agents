@@ -15,6 +15,7 @@ type sdkEventMsg struct {
 }
 
 type approvalPromptMsg struct {
+	ctx     context.Context
 	req     tool.ApprovalRequest
 	replyCh chan tool.ApprovalDecision
 }
@@ -61,7 +62,7 @@ func (b *Bridge) Approve(ctx context.Context, req tool.ApprovalRequest) (tool.Ap
 	}
 
 	replyCh := make(chan tool.ApprovalDecision, 1)
-	p.Send(approvalPromptMsg{req: req, replyCh: replyCh})
+	p.Send(approvalPromptMsg{ctx: ctx, req: req, replyCh: replyCh})
 
 	select {
 	case dec := <-replyCh:

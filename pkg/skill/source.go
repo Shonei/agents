@@ -67,6 +67,10 @@ func (d DirSource) Load() ([]*Skill, error) {
 		}
 
 		capturedDir := skillDir
+		if absDir, absErr := filepath.Abs(capturedDir); absErr == nil {
+			capturedDir = absDir
+		}
+		s.Dir = capturedDir
 		s.Files = listFSFiles(os.DirFS(capturedDir), ".")
 		s.readFile = func(relPath string) ([]byte, error) {
 			r, openErr := os.OpenRoot(capturedDir)

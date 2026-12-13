@@ -12,14 +12,17 @@ import (
 	"github.com/Shonei/agents/pkg/core"
 )
 
-func TestExecutorParallelAndOrdered(t *testing.T) {
+func TestExecutorSequentialAndOrdered(t *testing.T) {
 	type echoArgs struct {
 		Value string `json:"value"`
 		Delay int    `json:"delay_ms"`
 	}
 
-	var active atomic.Int32
-	var maxActive atomic.Int32
+	var (
+		active    atomic.Int32
+		maxActive atomic.Int32
+		order     []string
+	)
 
 	echoTool := NewTypedTool[echoArgs]("echo", "echoes value", nil, func(ctx context.Context, _ Env, args echoArgs) (core.ToolResult, error) {
 		cur := active.Add(1)
@@ -38,17 +41,19 @@ func TestExecutorParallelAndOrdered(t *testing.T) {
 		case <-ctx.Done():
 			return core.ToolResult{}, ctx.Err()
 		case <-timer.C:
+			order = append(order, args.Value)
+
 			return core.ToolResult{Content: "echo:" + args.Value}, nil
 		}
 	})
 
 	reg := NewRegistry(echoTool)
-	exec := NewExecutor(reg, 4)
+	exec := NewExecutor(reg)
 
 	calls := []core.ToolUseBlock{
-		{ID: "1", Name: "echo", Input: json.RawMessage(`{"value":"first","delay_ms":40}`)},
-		{ID: "2", Name: "echo", Input: json.RawMessage(`{"value":"second","delay_ms":10}`)},
-		{ID: "3", Name: "echo", Input: json.RawMessage(`{"value":"third","delay_ms":20}`)},
+		{ID: "1", Name: "echo", Input: json.RawMessage(`{"value":"first","delay_ms":20}`)},
+		{ID: "2", Name: "echo", Input: json.RawMessage(`{"value":"second","delay_ms":5}`)},
+		{ID: "3", Name: "echo", Input: json.RawMessage(`{"value":"third","delay_ms":10}`)},
 	}
 
 	outcomes := exec.ExecuteBatch(context.Background(), Env{}, calls)
@@ -56,26 +61,72 @@ func TestExecutorParallelAndOrdered(t *testing.T) {
 	require.Equal(t, "echo:first", outcomes[0].Result.Content)
 	require.Equal(t, "echo:second", outcomes[1].Result.Content)
 	require.Equal(t, "echo:third", outcomes[2].Result.Content)
-	require.GreaterOrEqual(t, maxActive.Load(), int32(2))
+	require.Equal(t, []string{"first", "second", "third"}, order)
+	require.Equal(t, int32(1), maxActive.Load())
 }
 
 func TestExecutorCancellationSynthesizesErrorResults(t *testing.T) {
+	var executed atomic.Int32
 	blockTool := NewFuncTool(core.ToolDefinition{Name: "block"}, func(ctx context.Context, _ Env, _ json.RawMessage) (core.ToolResult, error) {
+		executed.Add(1)
 		<-ctx.Done()
 
 		return core.ToolResult{}, ctx.Err()
 	})
 
 	reg := NewRegistry(blockTool)
-	exec := NewExecutor(reg, 2)
+	exec := NewExecutor(reg)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 
 	outcomes := exec.ExecuteBatch(ctx, Env{}, []core.ToolUseBlock{
 		{ID: "1", Name: "block", Input: json.RawMessage(`{}`)},
+		{ID: "2", Name: "block", Input: json.RawMessage(`{}`)},
 	})
-	require.Len(t, outcomes, 1)
-	require.True(t, outcomes[0].Result.IsError)
-	require.ErrorIs(t, outcomes[0].Err, context.DeadlineExceeded)
+	require.Len(t, outcomes, 2)
+	require.Equal(t, int32(1), executed.Load())
+	for _, oc := range outcomes {
+		require.True(t, oc.Result.IsError)
+		require.ErrorIs(t, oc.Err, context.DeadlineExceeded)
+	}
+}
+
+func TestExecutorAbortedShortCircuitsRemainingCalls(t *testing.T) {
+	type opArgs struct {
+		Seq   int  `json:"seq"`
+		Abort bool `json:"abort,omitempty"`
+	}
+
+	var ran []int
+	opTool := NewTypedTool[opArgs]("op", "op", nil, func(_ context.Context, _ Env, args opArgs) (core.ToolResult, error) {
+		ran = append(ran, args.Seq)
+		if args.Abort {
+			return core.ToolResult{}, ErrAborted
+		}
+
+		return core.ToolResult{Content: "ok"}, nil
+	})
+
+	reg := NewRegistry(opTool)
+	exec := NewExecutor(reg)
+
+	calls := []core.ToolUseBlock{
+		{ID: "1", Name: "op", Input: json.RawMessage(`{"seq":1}`)},
+		{ID: "2", Name: "op", Input: json.RawMessage(`{"seq":2,"abort":true}`)},
+		{ID: "3", Name: "op", Input: json.RawMessage(`{"seq":3}`)},
+	}
+
+	outcomes := exec.ExecuteBatch(context.Background(), Env{}, calls)
+	require.Len(t, outcomes, 3)
+	require.Equal(t, []int{1, 2}, ran)
+
+	require.NoError(t, outcomes[0].Err)
+	require.False(t, outcomes[0].Result.IsError)
+
+	require.ErrorIs(t, outcomes[1].Err, ErrAborted)
+	require.True(t, outcomes[1].Result.IsError)
+
+	require.ErrorIs(t, outcomes[2].Err, ErrAborted)
+	require.True(t, outcomes[2].Result.IsError)
 }

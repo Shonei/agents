@@ -87,6 +87,7 @@ func NewDeleteFileTool(requireConfirmation bool) tool.Tool {
 			}
 
 			target := resolvePath(env, in.Path)
+
 			info, err := os.Stat(target)
 			if err != nil {
 				return core.ToolResult{Content: fmt.Sprintf("failed to stat %s: %v", in.Path, err), IsError: true}, nil

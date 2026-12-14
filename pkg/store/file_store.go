@@ -57,6 +57,15 @@ func (f *FileStore) BaseDir() string {
 	return f.baseDir
 }
 
+// SessionDir returns the resolved directory path for a specific session ID.
+func (f *FileStore) SessionDir(sessionID string) (string, error) {
+	if err := validateSessionID(sessionID); err != nil {
+		return "", err
+	}
+
+	return filepath.Join(f.baseDir, sessionID), nil
+}
+
 // SaveMeta writes session metadata atomically to meta.json.
 func (f *FileStore) SaveMeta(_ context.Context, meta SessionMeta) error {
 	if err := validateSessionID(meta.ID); err != nil {

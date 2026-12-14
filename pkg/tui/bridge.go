@@ -54,6 +54,10 @@ func (b *Bridge) Emit(_ context.Context, ev core.Event) {
 
 // Approve implements tool.ApprovalGate by displaying an interactive prompt in the TUI.
 func (b *Bridge) Approve(ctx context.Context, req tool.ApprovalRequest) (tool.ApprovalDecision, error) {
+	if err := ctx.Err(); err != nil {
+		return tool.ApprovalAbort, err
+	}
+
 	b.mu.RLock()
 	p := b.prog
 	b.mu.RUnlock()

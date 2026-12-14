@@ -516,7 +516,7 @@ func (c *Client) convertRequest(req core.ModelRequest) ([]*genai.Content, *genai
 			switch blk.Type {
 			case core.ContentTypeText:
 				parts = append(parts, genai.NewPartFromText(blk.Text))
-			case core.ContentTypeImage:
+			case core.ContentTypeImage, core.ContentTypeFile:
 				if blk.Blob != nil {
 					parts = append(parts, &genai.Part{
 						InlineData: &genai.Blob{
@@ -556,11 +556,19 @@ func (c *Client) convertRequest(req core.ModelRequest) ([]*genai.Content, *genai
 				if name == "" {
 					name = blk.ToolResult.ToolUseID
 				}
+				fnResp := &genai.FunctionResponse{
+					Name:     name,
+					Response: responseMap,
+				}
+				for _, att := range blk.ToolResult.Attachments {
+					raw := decodeBytes(att.Data)
+					if len(raw) == 0 || att.MimeType == "" {
+						continue
+					}
+					fnResp.Parts = append(fnResp.Parts, genai.NewFunctionResponsePartFromBytes(raw, att.MimeType))
+				}
 				parts = append(parts, &genai.Part{
-					FunctionResponse: &genai.FunctionResponse{
-						Name:     name,
-						Response: responseMap,
-					},
+					FunctionResponse: fnResp,
 				})
 			}
 		}

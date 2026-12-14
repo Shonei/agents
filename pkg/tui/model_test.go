@@ -2,7 +2,10 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,6 +16,7 @@ import (
 	"github.com/Shonei/agents/pkg/core"
 	"github.com/Shonei/agents/pkg/provider"
 	"github.com/Shonei/agents/pkg/runtime"
+	"github.com/Shonei/agents/pkg/skill"
 	"github.com/Shonei/agents/pkg/store"
 	"github.com/Shonei/agents/pkg/subagent"
 	"github.com/Shonei/agents/pkg/tool"
@@ -179,6 +183,104 @@ func TestFormatTokens(t *testing.T) {
 	require.Equal(t, "24.3k", formatTokens(24300))
 	require.Equal(t, "120k", formatTokens(120000))
 	require.Equal(t, "1.5M", formatTokens(1500000))
+}
+
+func TestTUIContextBreakdown(t *testing.T) {
+	workDir := t.TempDir()
+	require.NoError(t, os.WriteFile(
+		filepath.Join(workDir, "AGENTS.md"),
+		[]byte("Always write tests."),
+		0o600,
+	))
+
+	skillsReg, err := skill.NewRegistry(skill.MemorySource{
+		Skills: []skill.MemorySkill{
+			{
+				Skill: &skill.Skill{
+					Name:        "vrun",
+					Description: "Versori Run helper.",
+					Body:        "Use vrun deploy.",
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	toolsReg := tool.NewRegistry(tool.NewFuncTool(
+		core.ToolDefinition{
+			Name:        "bash",
+			Description: "Run shell commands.",
+			InputSchema: map[string]any{"type": "object"},
+		},
+		func(_ context.Context, _ tool.Env, _ json.RawMessage) (core.ToolResult, error) {
+			return core.ToolResult{}, nil
+		},
+	))
+
+	sess, err := runtime.NewSession(runtime.Config{
+		Provider:     &stubTUIProvider{},
+		SystemPrompt: "You are a helpful coding assistant.",
+		WorkDir:      workDir,
+		Tools:        toolsReg,
+		ServerTools:  []core.ServerTool{{Name: core.ServerToolGoogleSearch}},
+		Skills:       skillsReg,
+	})
+	require.NoError(t, err)
+	sess.SetHistory([]core.Message{
+		core.NewTextMessage(core.RoleUser, "List files"),
+		{
+			Role: core.RoleAssistant,
+			Blocks: []core.ContentBlock{
+				{
+					Type: core.ContentTypeToolUse,
+					ToolUse: &core.ToolUseBlock{
+						ID:    "call_1",
+						Name:  "bash",
+						Input: json.RawMessage(`{"command":"ls"}`),
+					},
+				},
+			},
+		},
+		{
+			Role: core.RoleUser,
+			Blocks: []core.ContentBlock{
+				{
+					Type: core.ContentTypeToolResult,
+					ToolResult: &core.ToolResultBlock{
+						ToolUseID: "call_1",
+						Name:      "bash",
+						Content:   "main.go\nREADME.md",
+					},
+				},
+			},
+		},
+	})
+
+	m := New(Options{
+		Session:          sess,
+		AgentName:        "coder",
+		ModelName:        "test-model",
+		MaxContextTokens: 120000,
+		WorkDir:          workDir,
+		Meta:             store.SessionMeta{ID: "sess_breakdown"},
+	})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	m.handleSlashCommand("/context")
+	vp := m.viewport.View()
+	require.Contains(t, vp, "Estimated breakdown")
+	require.Contains(t, vp, "System prompt:")
+	require.Contains(t, vp, "Project instructions:")
+	require.Contains(t, vp, "AGENTS.md")
+	require.Contains(t, vp, "Skills (1):")
+	require.Contains(t, vp, "vrun")
+	require.Contains(t, vp, "Tools (")
+	require.Contains(t, vp, "bash")
+	require.Contains(t, vp, "Server tools (1):")
+	require.Contains(t, vp, core.ServerToolGoogleSearch)
+	require.Contains(t, vp, "Messages (3):")
+	require.Contains(t, vp, "Tool calls (1):")
+	require.Contains(t, vp, "Tool results (1):")
 }
 
 type stubTUIProvider struct {

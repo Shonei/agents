@@ -41,20 +41,21 @@ type SafetyConfig struct {
 
 // AgentConfig defines a runnable agent or subagent profile.
 type AgentConfig struct {
-	Description      string   `yaml:"description,omitempty"`
-	Provider         string   `yaml:"provider,omitempty"`
-	Model            string   `yaml:"model,omitempty"`
-	Thinking         string   `yaml:"thinking,omitempty"`
-	Temperature      *float64 `yaml:"temperature,omitempty"`
-	MaxTokens        int      `yaml:"max_tokens,omitempty"`
-	MaxSteps         int      `yaml:"max_steps,omitempty"`
-	MaxContextTokens int      `yaml:"max_context_tokens,omitempty"`
-	SystemPrompt     string   `yaml:"system_prompt,omitempty"`
-	Tools            []string `yaml:"tools,omitempty"`
-	ServerTools      []string `yaml:"server_tools,omitempty"`
-	Skills           []string `yaml:"skills,omitempty"`
-	Subagents        []string `yaml:"subagents,omitempty"`
-	Shell            string   `yaml:"shell,omitempty"`
+	Description        string   `yaml:"description,omitempty"`
+	Provider           string   `yaml:"provider,omitempty"`
+	Model              string   `yaml:"model,omitempty"`
+	Thinking           string   `yaml:"thinking,omitempty"`
+	Temperature        *float64 `yaml:"temperature,omitempty"`
+	MaxTokens          int      `yaml:"max_tokens,omitempty"`
+	MaxSteps           int      `yaml:"max_steps,omitempty"`
+	MaxContextTokens   int      `yaml:"max_context_tokens,omitempty"`
+	ToolOutputMaxBytes int      `yaml:"tool_output_max_bytes,omitempty"`
+	SystemPrompt       string   `yaml:"system_prompt,omitempty"`
+	Tools              []string `yaml:"tools,omitempty"`
+	ServerTools        []string `yaml:"server_tools,omitempty"`
+	Skills             []string `yaml:"skills,omitempty"`
+	Subagents          []string `yaml:"subagents,omitempty"`
+	Shell              string   `yaml:"shell,omitempty"`
 }
 
 // Config is the root v2 YAML configuration.

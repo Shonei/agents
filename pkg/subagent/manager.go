@@ -96,13 +96,14 @@ type Handle struct {
 
 // ManagerConfig configures a subagent Manager.
 type ManagerConfig struct {
-	ParentSessionID string
-	DefaultProvider provider.Provider
-	DefaultTools    *tool.Registry
-	DefaultSkills   *skill.Registry
-	DefaultApproval tool.ApprovalGate
-	DefaultWorkDir  string
-	Sink            core.EventSink
+	ParentSessionID   string
+	DefaultProvider   provider.Provider
+	DefaultTools      *tool.Registry
+	DefaultSkills     *skill.Registry
+	DefaultApproval   tool.ApprovalGate
+	DefaultWorkDir    string
+	DefaultMiddleware []runtime.Middleware
+	Sink              core.EventSink
 }
 
 type worker struct {
@@ -142,13 +143,14 @@ func (w *worker) snapshot() Handle {
 // Manager orchestrates spawning, messaging, waiting on, and stopping multiple
 // concurrent SDK subagents.
 type Manager struct {
-	parentID        string
-	defaultProvider provider.Provider
-	defaultTools    *tool.Registry
-	defaultSkills   *skill.Registry
-	defaultApproval tool.ApprovalGate
-	defaultWorkDir  string
-	sink            core.EventSink
+	parentID          string
+	defaultProvider   provider.Provider
+	defaultTools      *tool.Registry
+	defaultSkills     *skill.Registry
+	defaultApproval   tool.ApprovalGate
+	defaultWorkDir    string
+	defaultMiddleware []runtime.Middleware
+	sink              core.EventSink
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
@@ -171,18 +173,19 @@ func NewManager(cfg ManagerConfig) *Manager {
 	rCtx, rCancel := context.WithCancel(context.Background())
 
 	return &Manager{
-		parentID:        cfg.ParentSessionID,
-		defaultProvider: cfg.DefaultProvider,
-		defaultTools:    cfg.DefaultTools,
-		defaultSkills:   cfg.DefaultSkills,
-		defaultApproval: cfg.DefaultApproval,
-		defaultWorkDir:  cfg.DefaultWorkDir,
-		sink:            sink,
-		rootCtx:         rCtx,
-		rootCancel:      rCancel,
-		profiles:        make(map[string]Profile),
-		workers:         make(map[string]*worker),
-		notifyCh:        make(chan struct{}),
+		parentID:          cfg.ParentSessionID,
+		defaultProvider:   cfg.DefaultProvider,
+		defaultTools:      cfg.DefaultTools,
+		defaultSkills:     cfg.DefaultSkills,
+		defaultApproval:   cfg.DefaultApproval,
+		defaultWorkDir:    cfg.DefaultWorkDir,
+		defaultMiddleware: append([]runtime.Middleware(nil), cfg.DefaultMiddleware...),
+		sink:              sink,
+		rootCtx:           rCtx,
+		rootCancel:        rCancel,
+		profiles:          make(map[string]Profile),
+		workers:           make(map[string]*worker),
+		notifyCh:          make(chan struct{}),
 	}
 }
 
@@ -802,6 +805,9 @@ func (m *Manager) resolveSpec(spec SpawnSpec) (SpawnSpec, error) {
 	}
 	if out.WorkDir == "" {
 		out.WorkDir = m.defaultWorkDir
+	}
+	if len(out.Middleware) == 0 && len(m.defaultMiddleware) > 0 {
+		out.Middleware = append([]runtime.Middleware(nil), m.defaultMiddleware...)
 	}
 
 	return out, nil

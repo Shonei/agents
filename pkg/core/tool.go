@@ -28,7 +28,26 @@ type ToolChoice struct {
 
 // ToolResult is returned by a local Tool implementation.
 type ToolResult struct {
-	Content  string         `json:"content"`
-	IsError  bool           `json:"is_error,omitempty"`
-	Metadata map[string]any `json:"metadata,omitempty"`
+	Content     string            `json:"content"`
+	IsError     bool              `json:"is_error,omitempty"`
+	Attachments []MediaAttachment `json:"attachments,omitempty"`
+	Metadata    map[string]any    `json:"metadata,omitempty"`
+}
+
+// WithoutAttachmentData returns a copy of the ToolResult with raw base64 attachment
+// payloads cleared while preserving mime type, file path, and size metadata.
+// Useful when logging events so event streams stay lightweight.
+func (r ToolResult) WithoutAttachmentData() ToolResult {
+	if len(r.Attachments) == 0 {
+		return r
+	}
+
+	out := r
+	out.Attachments = make([]MediaAttachment, len(r.Attachments))
+	for i, att := range r.Attachments {
+		att.Data = ""
+		out.Attachments[i] = att
+	}
+
+	return out
 }

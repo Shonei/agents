@@ -200,3 +200,52 @@ func TestValidationErrors(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), EnvProject)
 }
+
+func TestGeminiMultimodalToolResultAndFileBlock(t *testing.T) {
+	cli := New(WithAPIKey("test-key"), WithModel("gemini-test"))
+	pngData := base64.StdEncoding.EncodeToString([]byte("png-bytes"))
+	pdfData := base64.StdEncoding.EncodeToString([]byte("pdf-bytes"))
+
+	contents, _ := cli.convertRequest(core.ModelRequest{
+		Messages: []core.Message{
+			{
+				Role: core.RoleUser,
+				Blocks: []core.ContentBlock{
+					{
+						Type: core.ContentTypeFile,
+						Blob: &core.Blob{MimeType: "application/pdf", Data: pdfData},
+					},
+				},
+			},
+			{
+				Role: core.RoleUser,
+				Blocks: []core.ContentBlock{
+					core.NewToolResultBlockWithAttachments(
+						"call_1",
+						"view_file",
+						"Loaded media file pic.png",
+						false,
+						[]core.MediaAttachment{
+							{MimeType: "image/png", Data: pngData, FilePath: "/tmp/pic.png"},
+						},
+					),
+				},
+			},
+		},
+	})
+
+	require.Len(t, contents, 2)
+	require.Len(t, contents[0].Parts, 1)
+	require.NotNil(t, contents[0].Parts[0].InlineData)
+	require.Equal(t, "application/pdf", contents[0].Parts[0].InlineData.MIMEType)
+	require.Equal(t, []byte("pdf-bytes"), contents[0].Parts[0].InlineData.Data)
+
+	require.Len(t, contents[1].Parts, 1)
+	fnResp := contents[1].Parts[0].FunctionResponse
+	require.NotNil(t, fnResp)
+	require.Equal(t, "view_file", fnResp.Name)
+	require.Len(t, fnResp.Parts, 1)
+	require.NotNil(t, fnResp.Parts[0].InlineData)
+	require.Equal(t, "image/png", fnResp.Parts[0].InlineData.MIMEType)
+	require.Equal(t, []byte("png-bytes"), fnResp.Parts[0].InlineData.Data)
+}

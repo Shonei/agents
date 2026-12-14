@@ -83,3 +83,45 @@ func TestOpenRouterGenerateAndStream(t *testing.T) {
 	require.Equal(t, "echo", uses[0].Name)
 	require.JSONEq(t, `{"msg":"ok"}`, string(uses[0].Input))
 }
+
+func TestOpenRouterMultimodalToolResults(t *testing.T) {
+	blocks := []core.ContentBlock{
+		core.NewToolResultBlockWithAttachments(
+			"tc1",
+			"view_file",
+			"Loaded pic.png",
+			false,
+			[]core.MediaAttachment{
+				{MimeType: "image/png", Data: "cG5n", FilePath: "/tmp/pic.png"},
+			},
+		),
+		core.NewToolResultBlockWithAttachments(
+			"tc2",
+			"view_file",
+			"Loaded doc.pdf",
+			false,
+			[]core.MediaAttachment{
+				{MimeType: "application/pdf", Data: "cGRm", FilePath: "/tmp/doc.pdf"},
+			},
+		),
+	}
+
+	msgs := convertMessageBlocks("user", blocks)
+	// Both role:tool messages must precede the synthesized role:user media message.
+	require.Len(t, msgs, 3)
+	require.Equal(t, "tool", msgs[0].Role)
+	require.Equal(t, "tc1", msgs[0].ToolCallID)
+	require.Equal(t, "tool", msgs[1].Role)
+	require.Equal(t, "tc2", msgs[1].ToolCallID)
+
+	require.Equal(t, "user", msgs[2].Role)
+	parts, ok := msgs[2].Content.([]contentPart)
+	require.True(t, ok)
+	require.Len(t, parts, 3)
+	require.Equal(t, "text", parts[0].Type)
+	require.Equal(t, "image_url", parts[1].Type)
+	require.Equal(t, "data:image/png;base64,cG5n", parts[1].ImageURL.URL)
+	require.Equal(t, "file", parts[2].Type)
+	require.Equal(t, "doc.pdf", parts[2].File.Filename)
+	require.Equal(t, "data:application/pdf;base64,cGRm", parts[2].File.FileData)
+}

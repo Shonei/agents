@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -530,9 +531,10 @@ func (c *Client) convertRequest(req core.ModelRequest, stream bool) *chatComplet
 
 func convertMessageBlocks(role string, blocks []core.ContentBlock) []wireMessage {
 	var (
-		out       []wireMessage
-		parts     []contentPart
-		toolCalls []wireToolCall
+		out             []wireMessage
+		parts           []contentPart
+		toolCalls       []wireToolCall
+		toolAttachments []core.MediaAttachment
 	)
 
 	flush := func() {
@@ -553,18 +555,47 @@ func convertMessageBlocks(role string, blocks []core.ContentBlock) []wireMessage
 		toolCalls = nil
 	}
 
+	flushToolAttachments := func() {
+		if len(toolAttachments) == 0 {
+			return
+		}
+		attParts := make([]contentPart, 0, len(toolAttachments)+1)
+		attParts = append(attParts, contentPart{
+			Type: "text",
+			Text: "Attached media returned by the preceding tool call(s):",
+		})
+		for _, att := range toolAttachments {
+			if p, ok := mediaAttachmentToContentPart(att); ok {
+				attParts = append(attParts, p)
+			}
+		}
+		if len(attParts) > 1 {
+			out = append(out, wireMessage{
+				Role:    "user",
+				Content: attParts,
+			})
+		}
+		toolAttachments = nil
+	}
+
 	for _, blk := range blocks {
+		if blk.Type != core.ContentTypeToolResult {
+			flushToolAttachments()
+		}
+
 		switch blk.Type {
 		case core.ContentTypeText:
 			parts = append(parts, contentPart{Type: "text", Text: blk.Text})
-		case core.ContentTypeImage:
+		case core.ContentTypeImage, core.ContentTypeFile:
 			if blk.Blob != nil {
-				parts = append(parts, contentPart{
-					Type: "image_url",
-					ImageURL: &imageURL{
-						URL: fmt.Sprintf("data:%s;base64,%s", blk.Blob.MimeType, blk.Blob.Data),
-					},
-				})
+				att := core.MediaAttachment{
+					MimeType: blk.Blob.MimeType,
+					Data:     blk.Blob.Data,
+					FilePath: blk.FilePath,
+				}
+				if p, ok := mediaAttachmentToContentPart(att); ok {
+					parts = append(parts, p)
+				}
 			}
 		case core.ContentTypeToolUse:
 			if blk.ToolUse == nil {
@@ -592,12 +623,56 @@ func convertMessageBlocks(role string, blocks []core.ContentBlock) []wireMessage
 				ToolCallID: blk.ToolResult.ToolUseID,
 				Content:    blk.ToolResult.Content,
 			})
+			if len(blk.ToolResult.Attachments) > 0 {
+				toolAttachments = append(toolAttachments, blk.ToolResult.Attachments...)
+			}
 		}
 	}
 
 	flush()
+	flushToolAttachments()
 
 	return out
+}
+
+func mediaAttachmentToContentPart(att core.MediaAttachment) (contentPart, bool) {
+	if att.Data == "" || att.MimeType == "" {
+		return contentPart{}, false
+	}
+
+	mime := strings.ToLower(strings.TrimSpace(att.MimeType))
+	switch {
+	case strings.HasPrefix(mime, "image/"):
+		return contentPart{
+			Type: "image_url",
+			ImageURL: &imageURL{
+				URL: fmt.Sprintf("data:%s;base64,%s", mime, att.Data),
+			},
+		}, true
+	case mime == "audio/wav" || mime == "audio/x-wav":
+		return contentPart{
+			Type:       "input_audio",
+			InputAudio: &inputAudio{Data: att.Data, Format: "wav"},
+		}, true
+	case mime == "audio/mpeg" || mime == "audio/mp3":
+		return contentPart{
+			Type:       "input_audio",
+			InputAudio: &inputAudio{Data: att.Data, Format: "mp3"},
+		}, true
+	default:
+		name := filepath.Base(att.FilePath)
+		if name == "" || name == "." || name == "/" {
+			name = "attachment"
+		}
+
+		return contentPart{
+			Type: "file",
+			File: &fileData{
+				Filename: name,
+				FileData: fmt.Sprintf("data:%s;base64,%s", mime, att.Data),
+			},
+		}, true
+	}
 }
 
 func (c *Client) convertResponse(resp chatCompletionResponse) (*core.ModelResponse, error) {
@@ -725,6 +800,8 @@ type contentPart struct {
 	Type         string        `json:"type"`
 	Text         string        `json:"text,omitempty"`
 	ImageURL     *imageURL     `json:"image_url,omitempty"`
+	File         *fileData     `json:"file,omitempty"`
+	InputAudio   *inputAudio   `json:"input_audio,omitempty"`
 	CacheControl *cacheControl `json:"cache_control,omitempty"`
 }
 
@@ -734,6 +811,16 @@ type cacheControl struct {
 
 type imageURL struct {
 	URL string `json:"url"`
+}
+
+type fileData struct {
+	Filename string `json:"filename,omitempty"`
+	FileData string `json:"file_data"`
+}
+
+type inputAudio struct {
+	Data   string `json:"data"`
+	Format string `json:"format"`
 }
 
 type wireTool struct {

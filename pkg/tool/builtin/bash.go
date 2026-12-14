@@ -23,13 +23,15 @@ import (
 )
 
 const (
-	defaultBashTimeout = 120 * time.Second
-	maxBashOutputBytes = 64 * 1024
+	defaultBashTimeout  = 120 * time.Second
+	maxBashCaptureBytes = 16 * 1024 * 1024 // OOM guard; OutputOffload handles context sizing
 )
 
 type lineRead struct {
-	line string
-	err  error
+	line      string
+	lineStart bool
+	hasNL     bool
+	err       error
 }
 
 // BashTool executes shell commands in a persistent shell session that preserves
@@ -134,10 +136,6 @@ func (b *BashTool) Execute(ctx context.Context, env tool.Env, raw json.RawMessag
 		return core.ToolResult{Content: fmt.Sprintf("bash error: %v", err), IsError: true}, nil
 	}
 
-	if len(out) > maxBashOutputBytes {
-		out = out[:maxBashOutputBytes] + "\n... (output truncated)"
-	}
-
 	if exitCode != 0 {
 		return core.ToolResult{
 			Content: fmt.Sprintf("exit code %d\n%s", exitCode, out),
@@ -211,7 +209,7 @@ func (b *BashTool) runCommand(ctx context.Context, workDir, command string, rese
 				return strings.TrimSpace(output.String()), 1, rd.err
 			}
 
-			if strings.HasPrefix(rd.line, prefix) {
+			if rd.lineStart && strings.HasPrefix(rd.line, prefix) {
 				rest := strings.TrimPrefix(rd.line, prefix)
 				ecStr, newCwd, _ := strings.Cut(rest, ":")
 				ec, _ := strconv.Atoi(strings.TrimSpace(ecStr))
@@ -222,9 +220,15 @@ func (b *BashTool) runCommand(ctx context.Context, workDir, command string, rese
 				return strings.TrimSpace(output.String()), ec, nil
 			}
 
-			if output.Len() < maxBashOutputBytes+1024 {
-				output.WriteString(rd.line)
-				output.WriteByte('\n')
+			if remaining := maxBashCaptureBytes - output.Len(); remaining > 0 {
+				if len(rd.line) > remaining {
+					output.WriteString(rd.line[:remaining])
+				} else {
+					output.WriteString(rd.line)
+					if rd.hasNL && output.Len() < maxBashCaptureBytes {
+						output.WriteByte('\n')
+					}
+				}
 			}
 		}
 	}
@@ -246,46 +250,67 @@ func (b *BashTool) startLocked() error {
 	}
 	b.cwd = cwd
 
-	cmd := exec.Command(shellPath) // #nosec G204 - resolved local shell binary
-	cmd.Dir = cwd
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-	stdin, err := cmd.StdinPipe()
+	cmdR, cmdW, err := os.Pipe()
 	if err != nil {
-		return fmt.Errorf("create stdin pipe: %w", err)
+		return fmt.Errorf("create command pipe: %w", err)
 	}
 
 	pr, pw, err := os.Pipe()
 	if err != nil {
-		_ = stdin.Close()
+		_ = cmdR.Close()
+		_ = cmdW.Close()
 
 		return fmt.Errorf("create output pipe: %w", err)
 	}
+
+	// Feed commands via fd 3 (/dev/fd/3) while leaving fd 0 attached to /dev/null
+	// so child commands cannot steal sentinel lines or block reading stdin.
+	// Setsid creates a new session and process group (pgid == pid) detached from
+	// the controlling terminal so interactive tools cannot freeze on SIGTTIN.
+	cmd := exec.Command(shellPath, "/dev/fd/3") // #nosec G204 - resolved local shell binary
+	cmd.Dir = cwd
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.ExtraFiles = []*os.File{cmdR}
 	cmd.Stdout = pw
 	cmd.Stderr = pw
 
 	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
+		_ = cmdR.Close()
+		_ = cmdW.Close()
 		_ = pr.Close()
 		_ = pw.Close()
 
 		return fmt.Errorf("start shell %s: %w", shellPath, err)
 	}
-	// Close parent's write end so reader sees EOF when child exits.
+	// Close parent's copies of child-side pipe ends so EOF propagates cleanly.
+	_ = cmdR.Close()
 	_ = pw.Close()
+
+	stdin := cmdW
 
 	lineCh := make(chan lineRead, 64)
 	go func() {
 		defer close(lineCh)
 		defer func() { _ = pr.Close() }()
 
-		scanner := bufio.NewScanner(pr)
-		scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
-		for scanner.Scan() {
-			lineCh <- lineRead{line: scanner.Text()}
-		}
-		if err := scanner.Err(); err != nil {
-			lineCh <- lineRead{err: err}
+		reader := bufio.NewReaderSize(pr, 64*1024)
+		lineStart := true
+		for {
+			chunk, isPrefix, err := reader.ReadLine()
+			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					lineCh <- lineRead{err: err}
+				}
+
+				return
+			}
+
+			lineCh <- lineRead{
+				line:      string(chunk),
+				lineStart: lineStart,
+				hasNL:     !isPrefix,
+			}
+			lineStart = !isPrefix
 		}
 	}()
 

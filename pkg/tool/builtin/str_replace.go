@@ -43,6 +43,9 @@ func NewStrReplaceTool(requireConfirmation bool) tool.Tool {
 			}
 
 			target := resolvePath(env, in.Path)
+			unlock := lockPath(target)
+			defer unlock()
+
 			info, err := os.Stat(target)
 			if err != nil {
 				return core.ToolResult{Content: fmt.Sprintf("failed to stat %s: %v", in.Path, err), IsError: true}, nil
@@ -82,7 +85,7 @@ func NewStrReplaceTool(requireConfirmation bool) tool.Tool {
 				updated = strings.Replace(content, in.OldStr, in.NewStr, 1)
 			}
 
-			if err := os.WriteFile(target, []byte(updated), info.Mode().Perm()); err != nil { // #nosec G703 - agent tool writes caller-requested file path
+			if err := writeFileAtomic(target, []byte(updated), info.Mode().Perm()); err != nil {
 				return core.ToolResult{Content: fmt.Sprintf("failed to write %s: %v", in.Path, err), IsError: true}, nil
 			}
 

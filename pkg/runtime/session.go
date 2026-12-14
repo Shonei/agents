@@ -79,6 +79,7 @@ type Session struct {
 	provider            provider.Provider
 	systemPrompt        string
 	projectInstructions string
+	instructionFiles    []InstructionFile
 	tools               *tool.Registry
 	executor            *tool.Executor
 	serverTools         []core.ServerTool
@@ -146,9 +147,13 @@ func NewSession(cfg Config) (*Session, error) {
 		envValues[k] = v
 	}
 
-	var projectInstructions string
+	var (
+		projectInstructions string
+		instructionFiles    []InstructionFile
+	)
 	if cfg.WorkDir != "" && !cfg.DisableProjectInstructions {
 		if instrFiles, loadErr := LoadProjectInstructions(cfg.WorkDir); loadErr == nil {
+			instructionFiles = instrFiles
 			projectInstructions = FormatInstructions(instrFiles)
 		}
 	}
@@ -160,6 +165,7 @@ func NewSession(cfg Config) (*Session, error) {
 		provider:            cfg.Provider,
 		systemPrompt:        cfg.SystemPrompt,
 		projectInstructions: projectInstructions,
+		instructionFiles:    instructionFiles,
 		tools:               toolReg,
 		executor:            tool.NewExecutor(toolReg, cfg.MaxToolConcurrency),
 		serverTools:         append([]core.ServerTool(nil), cfg.ServerTools...),
@@ -601,7 +607,7 @@ func (s *Session) executeTools(
 			_ = mw.AfterTool(stepCtx, tctx)
 		}
 
-		resCopy := oc.Result
+		resCopy := oc.Result.WithoutAttachmentData()
 		s.emit(stepCtx, core.Event{
 			Type:       core.EventToolCallCompleted,
 			Step:       step,
@@ -610,11 +616,12 @@ func (s *Session) executeTools(
 			ToolResult: &resCopy,
 		})
 
-		blocks = append(blocks, core.NewToolResultBlock(
+		blocks = append(blocks, core.NewToolResultBlockWithAttachments(
 			oc.Call.ID,
 			oc.Call.Name,
 			oc.Result.Content,
 			oc.Result.IsError,
+			oc.Result.Attachments,
 		))
 
 		if oc.Err != nil && firstFatal == nil {

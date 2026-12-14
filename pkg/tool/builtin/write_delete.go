@@ -37,6 +37,8 @@ func NewWriteFileTool(requireConfirmation bool) tool.Tool {
 			}
 
 			target := resolvePath(env, in.Path)
+			unlock := lockPath(target)
+			defer unlock()
 
 			if denied, err := checkApproval(ctx, env, requireConfirmation, tool.ApprovalRequest{
 				ToolName: "write_to_file",
@@ -52,7 +54,7 @@ func NewWriteFileTool(requireConfirmation bool) tool.Tool {
 				return core.ToolResult{Content: fmt.Sprintf("failed to create parent dirs: %v", err), IsError: true}, nil
 			}
 
-			if err := os.WriteFile(target, []byte(in.Content), 0o600); err != nil { // #nosec G703 - agent tool writes caller-requested file path
+			if err := writeFileAtomic(target, []byte(in.Content), 0o600); err != nil {
 				return core.ToolResult{Content: fmt.Sprintf("failed to write %s: %v", in.Path, err), IsError: true}, nil
 			}
 
@@ -87,6 +89,9 @@ func NewDeleteFileTool(requireConfirmation bool) tool.Tool {
 			}
 
 			target := resolvePath(env, in.Path)
+			unlock := lockPath(target)
+			defer unlock()
+
 			info, err := os.Stat(target)
 			if err != nil {
 				return core.ToolResult{Content: fmt.Sprintf("failed to stat %s: %v", in.Path, err), IsError: true}, nil

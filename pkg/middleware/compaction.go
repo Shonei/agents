@@ -143,6 +143,16 @@ func formatMessageForCompaction(b *strings.Builder, m core.Message) {
 			if blk.Text != "" {
 				fmt.Fprintf(b, "[%s]: %s\n", m.Role, blk.Text)
 			}
+		case core.ContentTypeImage, core.ContentTypeFile:
+			mime := string(blk.Type)
+			if blk.Blob != nil && blk.Blob.MimeType != "" {
+				mime = blk.Blob.MimeType
+			}
+			if blk.FilePath != "" {
+				fmt.Fprintf(b, "[%s attachment (%s): %s]\n", m.Role, mime, blk.FilePath)
+			} else {
+				fmt.Fprintf(b, "[%s attachment (%s)]\n", m.Role, mime)
+			}
 		case core.ContentTypeToolUse:
 			if blk.ToolUse != nil {
 				fmt.Fprintf(b, "[%s tool_use %s]: %s\n", m.Role, blk.ToolUse.Name, truncateStr(string(blk.ToolUse.Input), maxCompactionBlockChars))
@@ -154,6 +164,9 @@ func formatMessageForCompaction(b *strings.Builder, m core.Message) {
 					status = "error"
 				}
 				fmt.Fprintf(b, "[tool_result %s (%s)]: %s\n", blk.ToolResult.Name, status, truncateStr(blk.ToolResult.Content, maxCompactionBlockChars))
+				for _, att := range blk.ToolResult.Attachments {
+					fmt.Fprintf(b, "  [attachment %s: %s]\n", att.MimeType, att.FilePath)
+				}
 			}
 		}
 	}

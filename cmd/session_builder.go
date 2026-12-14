@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -108,15 +109,17 @@ func (b *sessionBuilder) build(resumeID string) (*runtime.Session, *subagent.Man
 		}
 	}
 
+	offloadMW := b.newOutputOffloadMiddleware()
+
 	// Build tools & optional subagent manager.
-	toolReg, mgr := b.buildToolsAndSubagents(sessionID, prov, skillsReg, sink)
+	toolReg, mgr := b.buildToolsAndSubagents(sessionID, prov, skillsReg, sink, offloadMW)
 
 	var serverTools []core.ServerTool
 	for _, st := range b.agentCfg.ServerTools {
 		serverTools = append(serverTools, core.ServerTool{Name: st})
 	}
 
-	var mws []runtime.Middleware
+	mws := []runtime.Middleware{offloadMW}
 	if b.agentCfg.MaxContextTokens > 0 {
 		mws = append(mws, middleware.NewCompaction(middleware.CompactionConfig{
 			Summarizer:       prov,
@@ -171,6 +174,25 @@ func (b *sessionBuilder) build(resumeID string) (*runtime.Session, *subagent.Man
 	return sess, mgr, meta, nil
 }
 
+func (b *sessionBuilder) newOutputOffloadMiddleware() *middleware.OutputOffload {
+	var outputDir func(string) string
+	if fs, ok := b.store.(*store.FileStore); ok {
+		outputDir = func(sessionID string) string {
+			dir, err := fs.SessionDir(sessionID)
+			if err != nil {
+				return ""
+			}
+
+			return filepath.Join(dir, "outputs")
+		}
+	}
+
+	return middleware.NewOutputOffload(middleware.OutputOffloadConfig{
+		OutputDir:      outputDir,
+		MaxInlineBytes: b.agentCfg.ToolOutputMaxBytes,
+	})
+}
+
 func (b *sessionBuilder) buildToolsAndSubagents(
 	parentSessionID string,
 	defaultProv interface {
@@ -179,6 +201,7 @@ func (b *sessionBuilder) buildToolsAndSubagents(
 	},
 	skillsReg *skill.Registry,
 	sink core.EventSink,
+	offloadMW runtime.Middleware,
 ) (*tool.Registry, *subagent.Manager) {
 	_ = defaultProv
 	reg := tool.NewRegistry()
@@ -229,14 +252,19 @@ func (b *sessionBuilder) buildToolsAndSubagents(
 	var mgr *subagent.Manager
 	if enableSubagents || len(b.agentCfg.Subagents) > 0 {
 		prov, _ := b.cfg.BuildProvider(b.agentCfg)
+		var subMws []runtime.Middleware
+		if offloadMW != nil {
+			subMws = []runtime.Middleware{offloadMW}
+		}
 		mgr = subagent.NewManager(subagent.ManagerConfig{
-			ParentSessionID: parentSessionID,
-			DefaultProvider: prov,
-			DefaultTools:    allCore,
-			DefaultSkills:   skillsReg,
-			DefaultApproval: b.gate,
-			DefaultWorkDir:  b.workDir,
-			Sink:            sink,
+			ParentSessionID:   parentSessionID,
+			DefaultProvider:   prov,
+			DefaultTools:      allCore,
+			DefaultSkills:     skillsReg,
+			DefaultApproval:   b.gate,
+			DefaultWorkDir:    b.workDir,
+			DefaultMiddleware: subMws,
+			Sink:              sink,
 		})
 
 		for _, subName := range b.agentCfg.Subagents {
@@ -266,6 +294,7 @@ func (b *sessionBuilder) buildToolsAndSubagents(
 				Approval:     b.gate,
 				WorkDir:      b.workDir,
 				MaxSteps:     subCfg.MaxSteps,
+				Middleware:   subMws,
 			})
 		}
 

@@ -94,6 +94,7 @@ type Model struct {
 	hideThinking   bool
 
 	pendingApproval *approvalPromptMsg
+	approvalQueue   []approvalPromptMsg
 
 	pickingSession bool
 	sessionList    []store.SessionMeta
@@ -227,8 +228,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case approvalPromptMsg:
-		copyMsg := msg
-		m.pendingApproval = &copyMsg
+		if msg.ctx != nil && msg.ctx.Err() != nil {
+			return m, nil
+		}
+		if m.pendingApproval == nil {
+			copyMsg := msg
+			m.pendingApproval = &copyMsg
+		} else {
+			m.approvalQueue = append(m.approvalQueue, msg)
+		}
 		m.resize()
 		m.refreshViewport()
 
@@ -864,8 +872,34 @@ func (m *Model) resolveApproval(dec tool.ApprovalDecision) {
 	default:
 	}
 
+	if dec == tool.ApprovalAbort {
+		for _, queued := range m.approvalQueue {
+			select {
+			case queued.replyCh <- tool.ApprovalAbort:
+			default:
+			}
+		}
+		m.approvalQueue = nil
+	} else {
+		m.popNextApproval()
+	}
+
 	m.resize()
 	m.refreshViewport()
+}
+
+func (m *Model) popNextApproval() {
+	for len(m.approvalQueue) > 0 {
+		next := m.approvalQueue[0]
+		m.approvalQueue = m.approvalQueue[1:]
+		if next.ctx != nil && next.ctx.Err() != nil {
+			continue
+		}
+		m.pendingApproval = &next
+
+		return
+	}
+	m.pendingApproval = nil
 }
 
 func (m *Model) openSessionPicker() {
@@ -1249,7 +1283,11 @@ func (m *Model) View() string {
 func (m *Model) renderApprovalOverlay() string {
 	req := m.pendingApproval.req
 	var b strings.Builder
-	fmt.Fprintf(&b, "Approval required: %s\n", req.Summary)
+	if len(m.approvalQueue) > 0 {
+		fmt.Fprintf(&b, "Approval required (+%d more queued): %s\n", len(m.approvalQueue), req.Summary)
+	} else {
+		fmt.Fprintf(&b, "Approval required: %s\n", req.Summary)
+	}
 	if reason, ok := req.Details["safety_reason"].(string); ok && reason != "" {
 		b.WriteString(warningTextStyle.Render("Safety classifier: "+reason) + "\n")
 	}
@@ -1407,7 +1445,79 @@ func (m *Model) formatContextReport() string {
 		fmt.Fprintf(&b, "\n  Compactions this session: %d", m.compactions)
 	}
 
+	if m.opts.Session != nil {
+		writeContextBreakdown(&b, m.opts.Session.InspectContext())
+	}
+
 	return b.String()
+}
+
+func writeContextBreakdown(b *strings.Builder, bd runtime.ContextBreakdown) {
+	total := bd.TotalEstimatedTokens
+	fmt.Fprintf(b, "\n\nEstimated breakdown (~%s tokens):", formatTokens(total))
+
+	fmt.Fprintf(b, "\n  System prompt:        ~%s%s", formatTokens(bd.SystemPromptTokens), formatPercent(bd.SystemPromptTokens, total))
+
+	if bd.ProjectInstructionsTokens > 0 || len(bd.InstructionFiles) > 0 {
+		names := make([]string, 0, len(bd.InstructionFiles))
+		for _, f := range bd.InstructionFiles {
+			if len(bd.InstructionFiles) > 1 {
+				names = append(names, fmt.Sprintf("%s (~%s)", f.Name, formatTokens(f.Tokens)))
+			} else {
+				names = append(names, f.Name)
+			}
+		}
+		fmt.Fprintf(b, "\n  Project instructions: ~%s%s", formatTokens(bd.ProjectInstructionsTokens), formatPercent(bd.ProjectInstructionsTokens, total))
+		if len(names) > 0 {
+			fmt.Fprintf(b, " [%s]", strings.Join(names, ", "))
+		}
+	}
+
+	if bd.SkillsTokens > 0 || len(bd.SkillNames) > 0 {
+		fmt.Fprintf(b, "\n  Skills (%d):           ~%s%s", len(bd.SkillNames), formatTokens(bd.SkillsTokens), formatPercent(bd.SkillsTokens, total))
+		if len(bd.SkillNames) > 0 {
+			fmt.Fprintf(b, " [%s]", strings.Join(bd.SkillNames, ", "))
+		}
+	}
+
+	toolNames := make([]string, 0, len(bd.Tools))
+	for _, t := range bd.Tools {
+		toolNames = append(toolNames, t.Name)
+	}
+	fmt.Fprintf(b, "\n  Tools (%d):            ~%s%s", len(bd.Tools), formatTokens(bd.ToolsTokens), formatPercent(bd.ToolsTokens, total))
+	if len(toolNames) > 0 {
+		fmt.Fprintf(b, " [%s]", strings.Join(toolNames, ", "))
+	}
+
+	if len(bd.ServerTools) > 0 {
+		fmt.Fprintf(b, "\n  Server tools (%d):     %s", len(bd.ServerTools), strings.Join(bd.ServerTools, ", "))
+	}
+
+	mb := bd.Messages
+	fmt.Fprintf(b, "\n  Messages (%d):         ~%s%s", mb.MessageCount, formatTokens(mb.TotalTokens), formatPercent(mb.TotalTokens, total))
+	if mb.UserTokens > 0 {
+		fmt.Fprintf(b, "\n    User:               ~%s", formatTokens(mb.UserTokens))
+	}
+	if mb.AssistantTokens > 0 {
+		fmt.Fprintf(b, "\n    Assistant:          ~%s", formatTokens(mb.AssistantTokens))
+	}
+	if mb.ToolCallCount > 0 {
+		fmt.Fprintf(b, "\n    Tool calls (%d):     ~%s", mb.ToolCallCount, formatTokens(mb.ToolCallTokens))
+	}
+	if mb.ToolResultCount > 0 {
+		fmt.Fprintf(b, "\n    Tool results (%d):   ~%s", mb.ToolResultCount, formatTokens(mb.ToolResultTokens))
+	}
+	if mb.MediaCount > 0 {
+		fmt.Fprintf(b, "\n    Media (%d):          ~%s", mb.MediaCount, formatTokens(mb.MediaTokens))
+	}
+}
+
+func formatPercent(part, total int) string {
+	if total <= 0 || part <= 0 {
+		return ""
+	}
+
+	return fmt.Sprintf(" (%d%%)", (part*100)/total)
 }
 
 func formatTokens(n int) string {

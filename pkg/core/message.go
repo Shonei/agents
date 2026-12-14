@@ -20,16 +20,26 @@ type ContentType string
 const (
 	ContentTypeText       ContentType = "text"
 	ContentTypeImage      ContentType = "image"
+	ContentTypeFile       ContentType = "file"
 	ContentTypeToolUse    ContentType = "tool_use"
 	ContentTypeToolResult ContentType = "tool_result"
 	ContentTypeThinking   ContentType = "thinking"
 	ContentTypeGrounding  ContentType = "grounding"
 )
 
-// Blob holds base64-encoded binary data (e.g. an image) with its MIME type.
+// Blob holds base64-encoded binary data (e.g. an image or PDF) with its MIME type.
 type Blob struct {
 	MimeType string `json:"mime_type"`
 	Data     string `json:"data"`
+}
+
+// MediaAttachment carries a binary media payload (e.g. image, PDF, audio, video)
+// returned by a tool call.
+type MediaAttachment struct {
+	MimeType  string `json:"mime_type"`
+	Data      string `json:"data,omitempty"`
+	FilePath  string `json:"file_path,omitempty"`
+	SizeBytes int64  `json:"size_bytes,omitempty"`
 }
 
 // ToolUseBlock represents a model's request to invoke a local tool.
@@ -42,10 +52,11 @@ type ToolUseBlock struct {
 
 // ToolResultBlock represents the output of executing a tool call.
 type ToolResultBlock struct {
-	ToolUseID string `json:"tool_use_id"`
-	Name      string `json:"name,omitempty"`
-	Content   string `json:"content"`
-	IsError   bool   `json:"is_error,omitempty"`
+	ToolUseID   string            `json:"tool_use_id"`
+	Name        string            `json:"name,omitempty"`
+	Content     string            `json:"content"`
+	IsError     bool              `json:"is_error,omitempty"`
+	Attachments []MediaAttachment `json:"attachments,omitempty"`
 }
 
 // GroundingMetadata carries provider-reported side-channel data about
@@ -100,13 +111,29 @@ func NewTextMessage(role Role, text string) Message {
 
 // NewToolResultBlock creates a ContentBlock carrying a tool execution result.
 func NewToolResultBlock(toolUseID, name, content string, isError bool) ContentBlock {
+	return NewToolResultBlockWithAttachments(toolUseID, name, content, isError, nil)
+}
+
+// NewToolResultBlockWithAttachments creates a ContentBlock carrying a tool execution result
+// and optional multimodal media attachments.
+func NewToolResultBlockWithAttachments(
+	toolUseID, name, content string,
+	isError bool,
+	attachments []MediaAttachment,
+) ContentBlock {
+	var atts []MediaAttachment
+	if len(attachments) > 0 {
+		atts = append([]MediaAttachment(nil), attachments...)
+	}
+
 	return ContentBlock{
 		Type: ContentTypeToolResult,
 		ToolResult: &ToolResultBlock{
-			ToolUseID: toolUseID,
-			Name:      name,
-			Content:   content,
-			IsError:   isError,
+			ToolUseID:   toolUseID,
+			Name:        name,
+			Content:     content,
+			IsError:     isError,
+			Attachments: atts,
 		},
 	}
 }

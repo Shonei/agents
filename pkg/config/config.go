@@ -329,12 +329,20 @@ func (c *Config) BuildSafetyProvider() (provider.Provider, error) {
 
 	zero := 0.0
 
+	// On Gemini/Vertex thinking models (e.g. gemini-3.8-flash), omitting ThinkingConfig
+	// leaves default thinking enabled, and thinking tokens count toward MaxOutputTokens.
+	// Use minimal thinking and generous token headroom so JSON verdicts are never starved.
+	thinking := "off"
+	if provName != "openrouter" {
+		thinking = "minimal"
+	}
+
 	return c.BuildProvider(AgentConfig{
 		Provider:    provName,
 		Model:       model,
-		MaxTokens:   256,
+		MaxTokens:   2048,
 		Temperature: &zero,
-		Thinking:    "off",
+		Thinking:    thinking,
 	})
 }
 

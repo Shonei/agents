@@ -14,8 +14,9 @@ import (
 )
 
 type stubClassifier struct {
-	reply string
-	err   error
+	reply      string
+	stopReason string
+	err        error
 }
 
 func (s stubClassifier) Name() string  { return "stub" }
@@ -26,7 +27,10 @@ func (s stubClassifier) Generate(_ context.Context, _ core.ModelRequest) (*core.
 		return nil, s.err
 	}
 
-	return &core.ModelResponse{Message: core.NewTextMessage(core.RoleAssistant, s.reply)}, nil
+	return &core.ModelResponse{
+		Message:    core.NewTextMessage(core.RoleAssistant, s.reply),
+		StopReason: s.stopReason,
+	}, nil
 }
 
 func (s stubClassifier) Stream(ctx context.Context, req core.ModelRequest) (<-chan core.StreamEvent, error) {
@@ -150,4 +154,44 @@ func TestAutoModeWorkDirRelativeAndSymlink(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, tool.ApprovalAllow, dec)
 	require.False(t, prompted)
+}
+
+func TestParseVerdictAndDiagnostics(t *testing.T) {
+	// Fenced JSON.
+	v, err := parseVerdict("```json\n{\"safe\": true, \"reason\": \"read-only\"}\n```")
+	require.NoError(t, err)
+	require.True(t, v.Safe)
+	require.Equal(t, "read-only", v.Reason)
+
+	// Surrounding prose with braces from jq/graphql and trailing empty JSON.
+	v, err = parseVerdict(`Command uses jq '{id, name}' -> {"safe": true, "reason": "read-only query"} {}`)
+	require.NoError(t, err)
+	require.True(t, v.Safe)
+	require.Equal(t, "read-only query", v.Reason)
+
+	// Missing "safe" field must fail rather than silently returning safe=false.
+	_, err = parseVerdict(`{"reason": "missing safe field"}`)
+	require.Error(t, err)
+
+	// Empty response surfaces stop_reason for debugging (e.g. MAX_TOKENS).
+	var capturedReason string
+	gate := NewGate(GateConfig{
+		InitialMode: ModeAuto,
+		WorkDir:     t.TempDir(),
+		Classifier:  stubClassifier{reply: "", stopReason: "MAX_TOKENS"},
+		Prompt: tool.ApprovalGateFunc(func(_ context.Context, req tool.ApprovalRequest) (tool.ApprovalDecision, error) {
+			capturedReason, _ = req.Details["safety_reason"].(string)
+
+			return tool.ApprovalDeny, nil
+		}),
+	})
+
+	dec, err := gate.Approve(context.Background(), tool.ApprovalRequest{
+		ToolName: "bash",
+		Details:  map[string]any{"command": "echo hi"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, tool.ApprovalDeny, dec)
+	require.Contains(t, capturedReason, "empty response")
+	require.Contains(t, capturedReason, "MAX_TOKENS")
 }

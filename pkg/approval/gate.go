@@ -214,33 +214,75 @@ func (g *Gate) classify(ctx context.Context, req tool.ApprovalRequest) Verdict {
 		return Verdict{Safe: false, Reason: fmt.Sprintf("safety check failed: %v", err)}
 	}
 
-	verdict, err := parseVerdict(resp.Message.Text())
+	raw := resp.Message.Text()
+	verdict, err := parseVerdict(raw)
 	if err != nil {
-		return Verdict{Safe: false, Reason: "safety classifier returned unparseable response"}
+		return Verdict{Safe: false, Reason: formatUnparseableReason(raw, resp.StopReason)}
 	}
 
 	return verdict
 }
 
+func formatUnparseableReason(raw, stopReason string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		if stopReason != "" {
+			return fmt.Sprintf("safety classifier returned empty response (stop_reason=%s)", stopReason)
+		}
+
+		return "safety classifier returned empty response"
+	}
+
+	snippet := strings.Join(strings.Fields(trimmed), " ")
+	const maxSnippet = 120
+	if len(snippet) > maxSnippet {
+		snippet = snippet[:maxSnippet] + "..."
+	}
+
+	if stopReason != "" {
+		return fmt.Sprintf("safety classifier returned unparseable response (stop_reason=%s): %q", stopReason, snippet)
+	}
+
+	return fmt.Sprintf("safety classifier returned unparseable response: %q", snippet)
+}
+
 func parseVerdict(raw string) (Verdict, error) {
 	cleaned := strings.TrimSpace(raw)
 	cleaned = strings.TrimPrefix(cleaned, "```json")
+	cleaned = strings.TrimPrefix(cleaned, "```JSON")
 	cleaned = strings.TrimPrefix(cleaned, "```")
 	cleaned = strings.TrimSuffix(cleaned, "```")
 	cleaned = strings.TrimSpace(cleaned)
 
-	start := strings.IndexByte(cleaned, '{')
-	end := strings.LastIndexByte(cleaned, '}')
-	if start >= 0 && end > start {
-		cleaned = cleaned[start : end+1]
+	if cleaned == "" {
+		return Verdict{}, fmt.Errorf("empty verdict response")
 	}
 
-	var v Verdict
-	if err := json.Unmarshal([]byte(cleaned), &v); err != nil {
-		return Verdict{}, err
+	type wireVerdict struct {
+		Safe   *bool  `json:"safe"`
+		Reason string `json:"reason"`
 	}
 
-	return v, nil
+	var direct wireVerdict
+	if err := json.Unmarshal([]byte(cleaned), &direct); err == nil && direct.Safe != nil {
+		return Verdict{Safe: *direct.Safe, Reason: direct.Reason}, nil
+	}
+
+	// Fall back to scanning for a JSON object containing a "safe" boolean field
+	// inside surrounding prose/fences. Scan backwards so echoed braces in any
+	// preamble don't swallow the actual verdict object.
+	for i := len(cleaned) - 1; i >= 0; i-- {
+		if cleaned[i] != '{' {
+			continue
+		}
+		dec := json.NewDecoder(strings.NewReader(cleaned[i:]))
+		var candidate wireVerdict
+		if err := dec.Decode(&candidate); err == nil && candidate.Safe != nil {
+			return Verdict{Safe: *candidate.Safe, Reason: candidate.Reason}, nil
+		}
+	}
+
+	return Verdict{}, fmt.Errorf("no valid verdict JSON found")
 }
 
 func (g *Gate) isInsideWorkDir(req tool.ApprovalRequest) bool {
